@@ -189,7 +189,13 @@ class RealmViewer:
         self.prune_masks = True
         # ---- multi-view consistency refinement (research extension) ----
         # Whether to refine the 3D mask with multi-view consistency voting.
-        self.consistency_refine = True
+        #
+        # Default is OFF, so that the "多视角一致性精修" button in the UI is
+        # a meaningful before/after comparison: clicking an id shows the
+        # raw Eq. 6 mask, and pressing the button re-decides it with the
+        # cross-view evidence.  Set REALM_MV_DEFAULT=1 to apply it to every
+        # selection automatically instead.
+        self.consistency_refine = bool(int(os.getenv("REALM_MV_DEFAULT", "0")))
         # How many cameras take part in the vote / the optimisation.
         self.consistency_views = int(os.getenv("REALM_MV_VIEWS", "32"))
         # Thresholds of the two-sided vote.  Measured on LERF figurines:
@@ -1721,18 +1727,80 @@ def build_app(viewer: RealmViewer):
         This is the research extension of direction three: the mask is
         re-decided using the cross-view evidence that Eq. 6 discards
         (see ``reasoneditor/consistency.py``).
+
+        Body:
+            enable : bool    -- turn the refinement on / off
+            ids    : list    -- the ids to (re-)apply it to
+            views  : int     -- optional, number of cameras to vote with
+            optimise : bool  -- optional, also run the multi-view optimisation
+
+        The refinement is *not* applied by default when the endpoint is
+        called without ``ids`` -- it only flips the flag, so the next
+        selection picks it up.
         """
         data = request.get_json(force=True) or {}
         enable = bool(data.get("enable", True))
         ids = data.get("ids") or []
+        views = data.get("views")
+        optimise = data.get("optimise")
+
         with lock:
+            if views is not None:
+                viewer.consistency_views = max(1, int(views))
+            if optimise is not None:
+                viewer.consistency_optimise = bool(optimise)
             viewer.consistency_refine = enable
             if ids:
                 viewer.set_active_ids(list(ids), consistency=enable)
+
         return jsonify({
             "ok": True,
-            "consistency": enable,
+            "consistency": viewer.consistency_refine,
+            "views": viewer.consistency_views,
+            "optimise": viewer.consistency_optimise,
             "stats": viewer._consistency_stats,
+        })
+
+    @app.route("/api/consistency_apply", methods=["POST"])
+    def consistency_apply():
+        """Run the multi-view consistency refinement once, on the given ids.
+
+        This is the endpoint behind the "多视角一致性精修" button.  It is
+        an *action*, not a toggle: it always applies the refinement and
+        reports what it did, so the user can compare the mask before and
+        after without changing any global state.
+        """
+        data = request.get_json(force=True) or {}
+        ids = [int(i) for i in (data.get("ids") or [])]
+        views = data.get("views")
+        optimise = data.get("optimise")
+
+        if not ids:
+            return jsonify({
+                "ok": False,
+                "error": "no_selection",
+                "message": "请先在下方「当前视角中的 3D 物体 id」表格里点击一个 id。",
+            }), 400
+
+        with lock:
+            prev_views = viewer.consistency_views
+            prev_opt = viewer.consistency_optimise
+            if views is not None:
+                viewer.consistency_views = max(1, int(views))
+            if optimise is not None:
+                viewer.consistency_optimise = bool(optimise)
+            try:
+                mask = viewer.set_active_ids(ids, consistency=True)
+            finally:
+                viewer.consistency_views = prev_views
+                viewer.consistency_optimise = prev_opt
+
+        stats = viewer._consistency_stats or {}
+        return jsonify({
+            "ok": True,
+            "ids": ids,
+            "n_gaussians": int((mask > 0.5).sum().item()) if mask is not None else 0,
+            "stats": stats,
         })
 
     @app.route("/api/clear_mask", methods=["POST"])
@@ -1899,6 +1967,18 @@ INDEX_HTML = r"""<!DOCTYPE html>
   button:hover { background:#e4e9f0; }
   button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
   button.primary:hover { filter:brightness(1.08); }
+  /* 「多视角一致性精修」按钮：占满板块宽度，运行中置灰。 */
+  button.wide { width:100%; padding:7px 10px; font-size:13px; }
+  button.wide:disabled { opacity:.55; cursor:progress; }
+  /* 按钮的运行中状态：一个小转圈，避免用户以为点击没生效。 */
+  button.wide.busy { position:relative; color:transparent; }
+  button.wide.busy::after {
+    content:''; position:absolute; left:50%; top:50%;
+    width:13px; height:13px; margin:-7px 0 0 -7px;
+    border:2px solid rgba(255,255,255,.45); border-top-color:#fff;
+    border-radius:50%; animation:mvspin .7s linear infinite;
+  }
+  @keyframes mvspin { to { transform:rotate(360deg); } }
   .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
   .chip { padding:4px 9px; border-radius:20px; background:var(--hover); border:1px solid var(--line);
           font-size:12px; cursor:pointer; color:var(--fg); }
@@ -2061,6 +2141,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <tbody id="idlist"></tbody>
         </table>
         <div class="idhint">点击任意 id 行，即可在左侧「选中物体」窗口中红色高亮该物体。</div>
+      </div>
+      <!-- 多视角一致性精修：一次性的动作按钮（不是开关）。
+           它对当前选中的 id 重新判决 3D 掩码的边界，并回报改动了多少高斯。 -->
+      <div class="pfoot">
+        <button id="btn_consistency" class="wide" onclick="applyConsistency()">
+          多视角一致性精修
+        </button>
+        <div class="hint" id="consistency_status"></div>
       </div>
     </div>
 
@@ -2321,6 +2409,66 @@ $('idlist').addEventListener('click', e => {
   if (!tr || tr.dataset.id === undefined) return;
   highlightId(+tr.dataset.id);
 });
+
+/* 「多视角一致性精修」按钮。
+ *
+ * 这是一个一次性的动作，不是开关：它把当前选中的 id 交给后端，
+ * 让后端用跨视角证据重新判决 3D 掩码的边界，然后把改动量回报出来。
+ *
+ * 之所以做成按钮而不是开关，是因为它有明显的计算开销（默认 32 个
+ * 视角，约 0.3 秒），做成开关的话每次改选 id 都会重算一遍。
+ */
+async function applyConsistency() {
+  const btn = $('btn_consistency');
+  const st  = $('consistency_status');
+  const ids = (highlightedIds || []).filter(i => i >= 0);
+
+  if (!ids.length) {
+    if (st) st.innerHTML = '<span class="warn">请先点击一个 3D 物体 id</span>';
+    return;
+  }
+
+  btn.disabled = true;
+  btn.classList.add('busy');
+  const label = btn.textContent;
+  btn.textContent = '精修中…';
+  if (st) st.innerHTML = '<span class="dim">正在用跨视角证据重新判决掩码边界…</span>';
+
+  try {
+    const r = await fetch('/api/consistency_apply', { method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ ids: ids }) });
+    const j = await r.json();
+
+    if (j.error) {
+      if (st) st.innerHTML = `<span class="warn">${j.message || j.error}</span>`;
+      return;
+    }
+
+    const s = j.stats || {};
+    const parts = [];
+    if (s.n_claim !== undefined) {
+      parts.push(`高斯 ${s.n_claim} → ${s.n_kept}`);
+    }
+    if (s.n_dropped) parts.push(`剔除误分 ${s.n_dropped}`);
+    if (s.n_promoted) parts.push(`补回边界 ${s.n_promoted}`);
+    if (st) {
+      st.innerHTML = '<span class="ok">✓ 精修完成</span>' +
+        (parts.length ? ' · <span class="dim">' + parts.join(' · ') + '</span>' : '');
+    }
+
+    // 轨道相机重绘，显示精修后的 3D 掩码。
+    orbitThrottled(480, 90);
+    // 同步左栏的「当前视角中的 3D 物体 id」表格？不需要 —— 掩码变了，
+    // 但该表格显示的是 2D 实例图的 id 统计，与 3D 掩码无关。
+  } catch (err) {
+    if (st) st.innerHTML = `<span class="warn">精修失败：${err}</span>`;
+  } finally {
+    btn.disabled = false;
+    btn.classList.remove('busy');
+    btn.textContent = label;
+  }
+}
 
 async function query() {
   const p = $('prompt').value.trim();
