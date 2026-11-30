@@ -267,6 +267,30 @@ class ReasonModelAPI:
         "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
     )
 
+    #: Model candidates for the MLLM, tried in order.
+    #:
+    #: The upstream code hard-coded ``qwen-vl-plus``.  That name was
+    #: retired: on the current DashScope gateway it answers
+    #: ``404 Model not exist`` even with a perfectly valid key, which
+    #: surfaces as a confusing "Invalid API-key" error because the
+    #: gateway reports the *model* failure the same way as an
+    #: authentication failure on the international endpoint.
+    #:
+    #: The newer names are tried first, and the list is resolved against
+    #: the live ``/models`` listing so a key that only has one of them
+    #: still works.  ``DASHSCOPE_MODEL`` overrides the whole list.
+    DEFAULT_MODELS = (
+        "qwen3-vl-plus",
+        "qwen3-omni-flash",
+        "qwen3.5-omni-plus",
+        "qwen3.8-omni-flash",
+        "qwen-vl-plus",   # the original upstream name, kept as a fallback
+    )
+
+    #: Models that can look at an image.  Used to pick a working default
+    #: out of the ``/models`` listing.
+    _VISION_HINTS = ("vl", "omni", "vision", "ocr")
+
     #: Fallback key file, same location the dashscope SDK reads.
     API_KEY_FILE = os.path.expanduser("~/.dashscope/api_key")
 
@@ -278,6 +302,54 @@ class ReasonModelAPI:
         except OSError:
             return None
 
+    # ------------------------------------------------------------------ #
+    # model resolution
+    # ------------------------------------------------------------------ #
+    def _list_models(self):
+        """Ask the gateway which models this key can use (may fail)."""
+        try:
+            resp = self.client.models.list()
+            return sorted(m.id for m in resp.data)
+        except Exception:
+            return []
+
+    def _resolve_model(self):
+        """Pick a vision model that this key can actually call.
+
+        ``DASHSCOPE_MODEL`` wins outright.  Otherwise the candidates are
+        intersected with the live model listing, so a key that only has
+        one of them still works.  If the listing is unavailable we fall
+        back to the candidate list and let the first successful call
+        decide.
+        """
+        override = os.getenv("DASHSCOPE_MODEL")
+        if override:
+            return override
+
+        candidates = list(self.DEFAULT_MODELS)
+        available = self._list_models()
+        if available:
+            usable = [m for m in candidates if m in available]
+            if not usable:
+                # None of the known names: fall back to any vision model
+                # the key does have, preferring "vl" over "omni".
+                visions = [m for m in available
+                           if any(h in m.lower() for h in self._VISION_HINTS)]
+                if not visions:
+                    raise RuntimeError(
+                        "This DashScope key cannot see images: none of the "
+                        f"known VL models are available. Available models "
+                        f"include {available[:12]}. Set DASHSCOPE_MODEL to "
+                        "one of them."
+                    )
+                visions.sort(key=lambda m: (0 if "vl" in m.lower() else 1, m))
+                usable = visions[:1]
+            return usable[0]
+
+        # No listing available -- trust the candidates and let the call
+        # itself decide which one answers.
+        return candidates[0]
+
     def __init__(self, system_prompt=None, model_id=None):
         self.system_prompt = system_prompt or (
             "You are a helpful assistant. I will provide an implicit description of the task. "
@@ -287,7 +359,6 @@ class ReasonModelAPI:
         )
         # ``reason_seg.py`` overrides ``sys_prompt`` when the agent starts.
         self.sys_prompt = self.system_prompt
-        self.model_id = model_id or os.getenv("DASHSCOPE_MODEL", "qwen-vl-plus")
 
         self.api_key = (
             os.getenv('DASHSCOPE_API_KEY')
@@ -302,6 +373,9 @@ class ReasonModelAPI:
 
         self.base_url = os.getenv("DASHSCOPE_BASE_URL") or self.DEFAULT_BASE_URLS[0]
         self.client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+        # Resolve the model *after* the client exists, so the listing can
+        # be queried.  An explicit model_id always wins.
+        self.model_id = model_id or self._resolve_model()
         # Filled in on the first successful call.
         self._resolved = False
         # Guards the mutable gateway state when several requests run in
@@ -332,18 +406,75 @@ class ReasonModelAPI:
             },
         ]
 
-    def _call(self, base_url, messages, max_tokens, timeout=None):
+    def _call(self, base_url, messages, max_tokens, timeout=None, model=None):
         client = OpenAI(
             api_key=self.api_key, base_url=base_url,
             timeout=timeout if timeout is not None else self.request_timeout,
             max_retries=0,
         )
         response = client.chat.completions.create(
-            model=self.model_id,
+            model=model or self.model_id,
             messages=messages,
             max_tokens=max_tokens,
         )
         return response.choices[0].message.content
+
+    @staticmethod
+    def _is_model_missing(exc):
+        """True when the gateway says "this model does not exist".
+
+        The gateway reports a missing model as a 404, which is easy to
+        confuse with an authentication problem.  We distinguish them so
+        that a retired model name triggers a fallback to another model
+        instead of blaming the API key.
+        """
+        text = str(exc).lower()
+        return ("model not exist" in text
+                or "does not exist or you do not have access" in text
+                or "model_not_found" in text)
+
+    def _model_candidates(self):
+        """The models to try, best first."""
+        override = os.getenv("DASHSCOPE_MODEL")
+        if override:
+            return [override]
+        if self.model_id in self.DEFAULT_MODELS:
+            rest = [m for m in self.DEFAULT_MODELS if m != self.model_id]
+            return [self.model_id] + rest
+        return [self.model_id]
+
+    def _failure_message(self, last_error):
+        """Build an error message that says what actually went wrong.
+
+        The gateway answers "this model does not exist" with a 404 on the
+        Chinese endpoint and with a 401 "Invalid API-key" on the
+        international one.  Reporting the 401 verbatim sends the user off
+        to rotate a perfectly good key, so the two cases are separated.
+        """
+        text = str(last_error or "")
+        low = text.lower()
+        if self._is_model_missing(last_error):
+            return (
+                "None of the candidate DashScope models could be called: "
+                f"{self._model_candidates()}.  The key itself authenticated "
+                "successfully, so this is a model-availability problem, not "
+                "an API-key problem.  List the models this key can use with "
+                "`python tools/dashscope_models.py`, then set DASHSCOPE_MODEL "
+                f"to one of them.  Last error: {text}"
+            )
+        if "401" in text or "invalid api-key" in low or "incorrect api key" in low:
+            return (
+                "DashScope rejected the API key (401).  Check that "
+                "DASHSCOPE_API_KEY is a key issued for the *Chinese* "
+                "gateway (dashscope.aliyuncs.com); a key from the "
+                "international site is not accepted there, and vice versa.  "
+                f"Last error: {text}"
+            )
+        return (
+            "All DashScope endpoints failed.  Check DASHSCOPE_API_KEY and that "
+            f"model '{self.model_id}' is enabled for the account.  "
+            f"Last error: {text}"
+        )
 
     def reason(self, image, prompt, min_pixels=512*28*28, max_pixels=2048*28*28):
         """Query the MLLM about one rendered view and return its raw answer."""
@@ -378,21 +509,28 @@ class ReasonModelAPI:
             ]
             last_error = None
             for base_url in candidates:
-                try:
-                    text = self._call(base_url, messages, max_tokens=1024)
-                except Exception as exc:  # noqa: BLE001
-                    last_error = exc
-                    print(f"[Warning] DashScope call failed on {base_url}: {exc}")
-                    continue
-                with self._lock:
-                    self.base_url = base_url
-                    self.client = OpenAI(api_key=self.api_key, base_url=base_url)
-                    self._resolved = True
-                return text
+                for model in self._model_candidates():
+                    try:
+                        text = self._call(base_url, messages, max_tokens=1024,
+                                          model=model)
+                    except Exception as exc:  # noqa: BLE001
+                        last_error = exc
+                        # A missing model is not an auth problem: move on
+                        # to the next model instead of blaming the gateway.
+                        if self._is_model_missing(exc):
+                            print(f"[Warning] model '{model}' is not available "
+                                  f"on {base_url}; trying the next candidate")
+                            continue
+                        print(f"[Warning] DashScope call failed on {base_url}: {exc}")
+                        break
+                    with self._lock:
+                        self.base_url = base_url
+                        self.client = OpenAI(api_key=self.api_key, base_url=base_url)
+                        self.model_id = model
+                        self._resolved = True
+                    return text
             raise RuntimeError(
-                "All DashScope endpoints failed.  Check DASHSCOPE_API_KEY and that "
-                f"model '{self.model_id}' is enabled for the account.  "
-                f"Last error: {last_error}"
+                self._failure_message(last_error)
             )
 
         # A single request needs no thread overhead.
@@ -441,18 +579,25 @@ class ReasonModelAPI:
         ]
         last_error = None
         for base_url in candidates:
-            try:
-                out = self._call(base_url, messages, max_tokens=256)
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-                print(f"[Warning] DashScope translate failed on {base_url}: {exc}")
-                continue
-            self.base_url = base_url
-            self.client = OpenAI(api_key=self.api_key, base_url=base_url)
-            return (out or "").strip()
+            for model in self._model_candidates():
+                try:
+                    out = self._call(base_url, messages, max_tokens=256, model=model)
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
+                    if self._is_model_missing(exc):
+                        print(f"[Warning] model '{model}' is not available for "
+                              f"translation; trying the next candidate")
+                        continue
+                    print(f"[Warning] DashScope translate failed on {base_url}: {exc}")
+                    break
+                self.base_url = base_url
+                self.client = OpenAI(api_key=self.api_key, base_url=base_url)
+                self.model_id = model
+                return (out or "").strip()
 
         raise RuntimeError(
-            f"All DashScope endpoints failed during translation. Last error: {last_error}"
+            "All DashScope endpoints failed during translation. "
+            f"Last error: {last_error}"
         )
 
     def reason_baseline(self, image_paths, prompt, min_pixels=512*28*28, max_pixels=2048*28*28):
@@ -487,8 +632,8 @@ class ReasonModelAPI:
 
         # 调用 API
         response = dashscope.MultiModalConversation.call(
-            api_key='<Your Key>',
-            model='qwen-vl-plus',
+            api_key=self.api_key,
+            model=self.model_id,
             messages=messages,
             vl_high_resolution_images=True
         )
@@ -518,11 +663,11 @@ class ReasonModelAPI:
         ]
 
         response = dashscope.MultiModalConversation.call(
-            # 若没有配置环境变量，请用百炼 API Key 将下行替换为： api_key="sk-xxx"
-            # 切勿把真实 key 硬编码并提交到仓库。
-            api_key = os.getenv('DASHSCOPE_API_KEY', '<Your API Key>'),
-            model = 'qwen-vl-plus',
-            messages = messages,
+            # 用与其它调用路径相同的密钥来源（环境变量优先，其次是
+            # ~/.dashscope/api_key），切勿把真实 key 硬编码并提交到仓库。
+            api_key=self.api_key,
+            model=self.model_id,
+            messages=messages,
             vl_high_resolution_images=True
         )
 

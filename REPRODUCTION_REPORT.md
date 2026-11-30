@@ -295,8 +295,41 @@ ALL CHECKS PASSED
 
 ```python
 # utils/reason_utils.py :: ReasonModelAPI
-base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-model    = 'qwen-vl-plus'
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"   # 自动在两个网关间回退
+model    = 自动解析（见 §5.2.1）
+```
+
+#### 5.2.1 模型名自动解析（重要）
+
+上游硬编码的模型名 **`qwen-vl-plus` 已经下线**。在当前网关上：
+
+- 中国网关返回 `404 Model not exist`
+- 国际网关返回 `401 Invalid API-key provided`
+
+**第二种尤其误导** —— 网关把「模型不存在」和「密钥无效」报成同一种错误，
+用户会以为自己的 key 坏了去重新申请，而 key 其实完全正常。
+
+本项目改为**自动解析**（`ReasonModelAPI._resolve_model()`）：
+
+1. `DASHSCOPE_MODEL` 环境变量优先；
+2. 否则调用 `GET /models` 列出该 key 实际可用的模型；
+3. 从候选列表 `qwen3-vl-plus → qwen3-omni-flash → qwen3.5-omni-plus
+   → qwen3.8-omni-flash → qwen-vl-plus` 中取第一个可用的；
+4. 若都不在列表里，则从可用模型中挑一个含 `vl`/`omni`/`vision`/`ocr` 的。
+
+运行时若某个模型返回 404，会自动换下一个候选，而不是直接报错。
+错误信息也会区分「模型不可用」与「密钥被拒」：
+
+```
+None of the candidate DashScope models could be called: [...]. The key
+itself authenticated successfully, so this is a model-availability
+problem, not an API-key problem.
+```
+
+查看当前 key 可用的模型：
+
+```bash
+python tools/dashscope_models.py
 ```
 
 `dashscope-intl` 是**国际站**端点。中国大陆账号用 `dashscope.aliyuncs.com`

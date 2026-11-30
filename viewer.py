@@ -666,12 +666,12 @@ class RealmViewer:
                 "error": "mllm_unavailable",
             }
 
-            # The real agent: ask the cloud MLLM for a box.
-            tmp_img = os.path.join(REPO_ROOT, "tmp_add", "viewer_query.jpg")
-            os.makedirs(os.path.dirname(tmp_img), exist_ok=True)
-            rgb.save(tmp_img, quality=95)
-            reason_output = self.reason_model.reason(tmp_img, prompt)
-            reason_output = _extract_json_block(reason_output)
+        # The real agent: ask the cloud MLLM for a box.
+        tmp_img = os.path.join(REPO_ROOT, "tmp_add", "viewer_query.jpg")
+        os.makedirs(os.path.dirname(tmp_img), exist_ok=True)
+        rgb.save(tmp_img, quality=95)
+        reason_output = self.reason_model.reason(tmp_img, prompt)
+        reason_output = _extract_json_block(reason_output)
         # The MLLM may answer in Chinese; CLIP (an English-only model) can
         # only score an English label, so translate it before scoring.
         reason_output = self._ensure_english_label(reason_output)

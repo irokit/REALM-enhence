@@ -101,7 +101,17 @@ def main():
     args = parser.parse_args()
 
     if not args.api_key:
-        print("DASHSCOPE_API_KEY is not set.")
+        # Fall back to the key file, the same way ReasonModelAPI does, so
+        # the tool works without exporting the variable every time.
+        key_file = os.path.expanduser("~/.dashscope/api_key")
+        try:
+            with open(key_file, "rt", encoding="utf-8") as f:
+                args.api_key = f.read().strip() or None
+        except OSError:
+            args.api_key = None
+
+    if not args.api_key:
+        print("DASHSCOPE_API_KEY is not set (and ~/.dashscope/api_key is absent).")
         return 2
 
     from openai import OpenAI
