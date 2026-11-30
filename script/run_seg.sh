@@ -68,7 +68,8 @@ for j in $list1; do
     echo "[SCENE] $i"
 
     data_folder="data/lerf/$i"
-    model_dir="output/rgb/lerf/$i"
+    # ``script/train.sh lerf/$i`` writes to ``output/lerf/$i``.
+    model_dir="output/lerf/$i"
     json_path="$data_folder/object_dict.json"
 
     if [[ ! -f "$json_path" ]]; then

@@ -95,6 +95,11 @@ class OptimizationParams(ParamGroup):
         self.reg3d_max_points = 300000
         self.reg3d_sample_size = 1000
 
+        # Learning rate of the 3D mask during the local-refinement stage.
+        # The mask is optimised with Adam, so the step size is roughly the
+        # amount by which a Gaussian's mask value may change per iteration.
+        self.mask_lr = 0.05
+
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):

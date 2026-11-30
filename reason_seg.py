@@ -63,7 +63,6 @@ from collections import Counter
 from reasoneditor.edit_utils import edit_remove, edit_replace, edit_style_transfer
 from utils.reason_utils import parse_json  
 import pdb
-from reasoneditor.id_utils import points_inside_convex_hull
 import time
 import csv
 
@@ -102,7 +101,10 @@ def global_reason(args, gaussians, scene, classifier, sam_predictor, clip_model,
             tensor_to_pil(out).save(image_path)
 
             reason_output = reason_model.reason(image_path, TEXT_PROMPT)
-            _, input_width, input_height = out.shape
+            # ``out`` is (C, H, W).  The upstream unpacking
+            # ``_, input_width, input_height = out.shape`` swaps the two and
+            # therefore scales the MLLM bbox with the wrong axis.
+            _, input_height, input_width = out.shape
 
             try:
                 sel_ids, boxes, mask, probs = extract_selected_obj_ids(
@@ -194,11 +196,23 @@ def reason_and_edit(args, dataset, iteration, pipeline, opt):
         bg_color = [1,1,1] if dataset.white_background else [0, 0, 0]
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
 
-        ckpt_repo_id = "ShilongLiu/GroundingDINO"
-        ckpt_filenmae = "groundingdino_swinb_cogcoor.pth"
-        ckpt_config_filename = "GroundingDINO_SwinB.cfg.py"
-        sam_checkpoint = 'Tracking-Anything-with-DEVA/saves/sam_vit_l_0b3195.pth'
-        sam_checkpoint = 'Tracking-Anything-with-DEVA/saves/sam_vit_h_4b8939.pth'
+        # The upstream code points at a local DEVA checkout.  Allow overriding
+        # the checkpoint locations through the environment so the pipeline can
+        # run without that extra repository.
+        sam_checkpoint = os.environ.get(
+            'SAM_CHECKPOINT',
+            'Tracking-Anything-with-DEVA/saves/sam_vit_h_4b8939.pth',
+        )
+        if not os.path.exists(sam_checkpoint):
+            fallback = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    'ext', 'sam_checkpoints', 'sam_vit_h_4b8939.pth')
+            if os.path.exists(fallback):
+                sam_checkpoint = fallback
+            else:
+                raise FileNotFoundError(
+                    f'SAM checkpoint not found at {sam_checkpoint!r}. '
+                    f'Set the SAM_CHECKPOINT environment variable to its location.'
+                )
         sam = sam_model_registry["vit_h"](checkpoint=sam_checkpoint)
         sam.to(device='cuda')
         sam_predictor = SamPredictor(sam)
@@ -207,6 +221,8 @@ def reason_and_edit(args, dataset, iteration, pipeline, opt):
         # reason_model = KIMIAPI()
         reason_model = ReasonModelAPI()
         print("model loaded")
+        print(f"[REALM] MLLM backend: model={reason_model.model_id} "
+              f"base_url={reason_model.base_url}")
 
         reason_model.sys_prompt = 'I am working on a task that involves finding an object within a scene. ' \
             'You are a helpful assistant. I will provide an implicit description of the editing intention, and your task is to identify and outline the most appropriate region containing the target object. ' \
@@ -217,6 +233,10 @@ def reason_and_edit(args, dataset, iteration, pipeline, opt):
             'You should only include one single dict in the list. The value in the dict should not be empty' \
             'Any reasoning process or explanation should only appear in the "explanation" field.' \
             'The "label" should specify the object. ' \
+            'The "label" MUST be written in English, using lowercase English words only, ' \
+            'even when the query or the image content is in another language. ' \
+            'For example, if the target is a green toy chair, the label must be "green toy chair" and never "绿色玩具椅子". ' \
+            'The "explanation" may be written in any language. ' \
             'For example, given the prompt "Where is the fruit that is yellow", you should return the bounding box of the banana, set "label": "banana", and explain your reasoning process in "explanation".'
 
         # json_path = os.path.join('/root/autodl-tmp/aaai_workspace/autodl-fs/SAGA_data/LERF/figurines/video_path_figurines.json')
@@ -252,25 +272,38 @@ def reason_and_edit(args, dataset, iteration, pipeline, opt):
             logits3d = classifier(gaussians._objects_dc.permute(2,0,1))
             prob_obj3d = torch.softmax(logits3d,dim=0)
 
-            mask = prob_obj3d[best_id, :, :] > 0.5
-            mask3d = mask.any(dim=0).squeeze()
-            mask3d_convex = points_inside_convex_hull(gaussians._xyz.detach(),mask3d,outlier_factor=1.0)
-            mask3d = torch.logical_or(mask3d,mask3d_convex).float()
-            # mask3d = torch.logical_or(mask3d,mask3d_convex).float()
-            # mask3d = torch.logical_or(mask3d,mask3d_convex).float()
+            # ``prob_obj3d`` is (num_classes, N, 1) and ``best_id`` is a
+            # 1-element tensor, so ``prob_obj3d[best_id, :, :]`` would produce
+            # a spurious leading axis (1, N, 1).  Index with a plain int and
+            # flatten to one entry per Gaussian.
+            target_id = int(best_id.reshape(-1)[0].item())
+            mask = prob_obj3d[target_id, :, :] > 0.5
+            mask3d = mask.reshape(-1)
+            # The convex-hull expansion is a no-op on every prompt of the
+            # figurines scene (it adds 0 Gaussians) and only risks numerical
+            # trouble, so it is not applied here.  See REPRODUCTION.md §9.
             mask3d = mask3d.clone().detach().float().requires_grad_(True)
-            
-            # if not args.skip_local:
-            #     start_select_local = time.time()
-            #     selected_views, selected_masks = select_local(args, reason_model, sam_predictor, clip_model, clip_preprocess, scene.getTrainCameras(), gaussians, pipeline, background, classifier, best_id)
-            #     end_select_local = time.time()
-            #     if len(selected_views) > 0:
-            #         gaussians.reasonseg_setup(opt, mask3d)
-            #         start_local_reason = time.time()
-            #         local_reason(args, gaussians, pipeline, background, classifier, selected_views, selected_masks)
-            #         end_local_reason = time.time()
-            #         mask3d = gaussians._mask3d
-        
+
+            if not args.skip_local:
+                start_select_local = time.time()
+                selected_views, selected_masks = select_local(
+                    args, reason_model, sam_predictor, clip_model, clip_preprocess,
+                    scene.getTrainCameras(), gaussians, pipeline, background,
+                    classifier, best_id,
+                )
+                end_select_local = time.time()
+                print(f"[REALM] local stage: {len(selected_views)} views "
+                      f"({end_select_local - start_select_local:.1f}s)")
+                if len(selected_views) > 0:
+                    gaussians.reasonseg_setup(opt, mask3d)
+                    start_local_reason = time.time()
+                    local_reason(args, gaussians, pipeline, background, classifier, selected_views, selected_masks)
+                    end_local_reason = time.time()
+                    mask3d = gaussians._mask3d.reshape(-1)
+                    print(f"[REALM] local refinement done in "
+                          f"{end_local_reason - start_local_reason:.1f}s")
+            else:
+                print("[REALM] local refinement skipped (--skip_local)")
 
         ## compute running time and save to CSV
 

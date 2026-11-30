@@ -164,14 +164,30 @@ class GaussianModel:
 
 
     def reasonseg_setup(self, training_args, mask3d):
+        """Set up the optimiser used by the local-refinement stage.
+
+        Only the 3D mask is optimised; the geometry and the appearance stay
+        frozen.  ``mask3d`` must be a **leaf** tensor with ``requires_grad``
+        set, otherwise ``loss.backward()`` would not produce gradients for it.
+        """
         self.percent_dense = training_args.percent_dense
         self._mask3d = mask3d
+        if not self._mask3d.requires_grad:
+            self._mask3d.requires_grad_(True)
+        if not self._mask3d.is_leaf:
+            self._mask3d = self._mask3d.detach().clone().requires_grad_(True)
 
         l = [
-            {'params': [self._mask3d], 'lr': training_args.opacity_lr, "name": "mask3d"}
+            {'params': [self._mask3d], 'lr': getattr(training_args, "mask_lr", 0.05),
+             "name": "mask3d"}
         ]
 
-        self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
+        # The per-group ``lr`` above is what the optimiser actually uses; the
+        # default is kept in sync so the optimiser is never created with a
+        # zero step size.
+        self.optimizer = torch.optim.Adam(
+            l, lr=getattr(training_args, "mask_lr", 0.05), eps=1e-15
+        )
 
 
     def training_setup(self, training_args):

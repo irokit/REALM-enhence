@@ -269,20 +269,23 @@ def sample_reason_cameras_cluster_then_topk(
 def sample_reason_cameras_cluster_then_find_id(
     views: List[Camera],
     gaussians, pipeline, background, classifier,
-    target_id: int,
+    target_id,
     n_cluster: int = 24,
+    top_k: int = 8,
     seed: int = 0,
 ) -> list[Camera]:
     """
     1) 先做 K-means 聚类得到代表视角 reps
-    2) 再在 reps 中筛出包含 target_id 的视角
+    2) 再在 reps 中筛出包含 target_id 的视角（按 target_id 像素数排序）
     """
     reps = _kmeans_representatives(views, n_cluster=n_cluster, seed=seed)
-    # id_views = filter_views_by_obj_id(
-    #     reps, gaussians, pipeline, background, classifier, target_id
-    # )
-    # 如果只想要一张，可取 id_views[0]
-    return reps
+    if target_id is None:
+        return reps
+    target_id = int(target_id)
+    id_views = filter_views_by_obj_id(
+        reps, gaussians, pipeline, background, classifier, target_id, top_k=top_k
+    )
+    return id_views
 def loadCam(args, id, cam_info, resolution_scale):
     orig_w, orig_h = cam_info.image.size
 
@@ -351,8 +354,27 @@ def camera_to_JSON(id, camera : Camera):
 
 
 def select_local(args, reason_model, sam_predictor, clip_model, clip_preprocess, views, gaussians, pipeline, background, classifier, best_id):
-    refine_cameras = sample_reason_cameras_cluster_then_find_id(views, gaussians, pipeline, background, classifier, best_id)
-    # refine_cameras = sample_reason_cameras_cluster_then_find_id(views, gaussians, pipeline, background, classifier, best_id)
+    """Pick the views that observe the target instance and get their fine masks.
+
+    The global stage votes on *instance ids*; the local stage instead needs
+    the **fine-grained 2D mask** of the object in each view, because the
+    3D mask optimisation is supervised by SAM masks that follow the real
+    object boundary rather than the coarse instance id.
+
+    Two fixes over the upstream code:
+
+    * ``best_id`` is a tensor, so ``(sel_ids == best_id).any()`` compared a
+      tensor against a tensor element-wise; it is unwrapped to a plain int
+      here.
+    * the mask returned by ``extract_selected_obj_ids`` is restricted to the
+      dominant instance id.  For the local stage we want the raw SAM mask
+      (``restrict_to_dominant=False``), otherwise the supervision is exactly
+      the coarse id mask we are trying to refine.
+    """
+    target_id = int(best_id.reshape(-1)[0].item()) if torch.is_tensor(best_id) else int(best_id)
+    refine_cameras = sample_reason_cameras_cluster_then_find_id(
+        views, gaussians, pipeline, background, classifier, target_id
+    )
     selected_views = []   # 存代表性 Camera
     selected_masks = []   # 存对应 mask (torch.bool [H,W])
     with torch.no_grad():
@@ -364,20 +386,20 @@ def select_local(args, reason_model, sam_predictor, clip_model, clip_preprocess,
             image_path = f"tmp_add/for_reason_{idx}.jpg"
             tensor_to_pil(out).save(image_path)
             reason_out = reason_model.reason(image_path, args.prompt)
-            _, W, H    = out.shape
+            _, H, W    = out.shape
 
             try:
                 sel_ids, boxes, mask, _ = extract_selected_obj_ids(
                     reason_out, out, pred_obj, sam_predictor,
                     input_width=W, input_height=H,
-                    clip_model=clip_model, clip_preprocess=clip_preprocess
+                    clip_model=clip_model, clip_preprocess=clip_preprocess,
+                    restrict_to_dominant=False,
                 )
                 mask_path = f"tmp_add/reason_mask_{idx}.jpg"
-                # pdb.set_trace()
-            
+
                 tensor_to_pil(mask.squeeze().unsqueeze(0).repeat(3, 1, 1)).save(mask_path)
 
-                if (sel_ids == best_id).any():
+                if target_id in sel_ids.cpu().tolist():
                     selected_views.append(view)
                     selected_masks.append(mask.clone().cpu())  # 复制到 CPU，免受后续修改
             except Exception as e:
@@ -385,8 +407,24 @@ def select_local(args, reason_model, sam_predictor, clip_model, clip_preprocess,
                 continue
     return selected_views, selected_masks
 
+
 def local_reason(args, gaussians, pipeline, background, classifier, selected_views, selected_masks):
+    """Refine the 3D mask so that its rendering matches the fine 2D masks.
+
+    The objective is an L1 loss between the rendered 3D mask and the SAM mask
+    of the corresponding view.  Only ``gaussians._mask3d`` is optimised; the
+    geometry and the appearance stay frozen.
+    """
     iteration_finetune = args.itr_finetune
+    if not selected_views:
+        print("[Warning] local_reason: no selected views, skipping refinement")
+        return
+
+    # ``render_mask`` expects a 1-D tensor with one entry per Gaussian.
+    mask3d = gaussians._mask3d
+    if mask3d.dim() > 1:
+        mask3d = mask3d.reshape(-1)
+
     view_index_stack = list(range(len(selected_views)))
     for step in tqdm(range(iteration_finetune)):
         torch.cuda.empty_cache()
@@ -395,15 +433,28 @@ def local_reason(args, gaussians, pipeline, background, classifier, selected_vie
         view_index = random.choice(view_index_stack)
         view_index_stack.remove(view_index)
 
-        out_target_pkg = render_mask(selected_views[view_index], gaussians, pipeline, background, gaussians._mask3d)
-        
-        loss = l1_loss(out_target_pkg['render'], selected_masks[view_index].squeeze().unsqueeze(0).repeat(3, 1, 1).float().cuda())
-        
-        if step % 50 ==0:
+        out_target_pkg = render_mask(
+            selected_views[view_index], gaussians, pipeline, background, mask3d
+        )
+
+        target = selected_masks[view_index].to(out_target_pkg['render'].device)
+        if target.dim() == 2:
+            target = target.unsqueeze(0)
+        target = target.float().expand_as(out_target_pkg['render'])
+
+        loss = l1_loss(out_target_pkg['render'], target)
+
+        if step % 50 == 0:
             tensor_to_pil(out_target_pkg['render']).save('tmp_add/for_reason.jpg')
         loss.backward()
         gaussians.optimizer.step()
         gaussians.optimizer.zero_grad(set_to_none=True)
+
+        # Keep the mask a valid soft mask in [0, 1]; without the clamp the
+        # Adam updates can push values far outside that range and the
+        # rendering saturates.
+        with torch.no_grad():
+            gaussians._mask3d.clamp_(0.0, 1.0)
 
 
 def remove_local(args, reason_model, sam_predictor, clip_model, clip_preprocess, views, gaussians, pipeline, background, classifier, best_id, mask3d):
@@ -429,7 +480,7 @@ def remove_local(args, reason_model, sam_predictor, clip_model, clip_preprocess,
             image_path = f"tmp_add/for_reason_remove_{idx}.jpg"
             to_pil_image(out).save(image_path)
             reason_out = reason_model.reason(image_path, args.prompt)
-            _, W, H    = out.shape
+            _, H, W    = out.shape
 
             try:
                 sel_ids, boxes, mask, _ = extract_selected_obj_ids(
@@ -481,7 +532,7 @@ def select_local_style(args, reason_model, sam_predictor, clip_model, clip_prepr
             image_path = f"tmp_add/for_reason_{idx}.jpg"
             tensor_to_pil(out).save(image_path)
             reason_out = reason_model.reason(image_path, args.prompt)
-            _, W, H    = out.shape
+            _, H, W    = out.shape
 
             try:
                 sel_ids, boxes, mask, _ = extract_selected_obj_ids(

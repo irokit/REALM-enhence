@@ -2,12 +2,25 @@ import json
 import random
 import io
 import ast
+import threading
 from PIL import Image, ImageDraw, ImageFont
 from PIL import ImageColor
 import xml.etree.ElementTree as ET
 import torch
-from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
 import os
+
+# The local Qwen2.5-VL weights are only needed by the offline ``ReasonModel``
+# backend.  Importing them eagerly breaks environments whose torch is older
+# than 2.1 (which the Qwen2.5-VL modelling code requires), so the import is
+# deferred and the API-based backends keep working.
+try:
+    from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
+except Exception as _qwen_import_error:  # pragma: no cover - env dependent
+    Qwen2_5_VLForConditionalGeneration = None
+    AutoProcessor = None
+    _QWEN_IMPORT_ERROR = _qwen_import_error
+else:
+    _QWEN_IMPORT_ERROR = None
 
 from openai import OpenAI
 import os
@@ -223,51 +236,224 @@ def extract_bounding_box_regions(im, bounding_boxes, input_width, input_height):
 
 
 class ReasonModelAPI:
-    def __init__(self, system_prompt=None, model_id="qwen2.5-vl-32b-instruct"):
+    """DashScope (百炼) MLLM backend.
+
+    The upstream implementation called the legacy native
+    ``dashscope.MultiModalConversation`` endpoint while *also* hard-coding an
+    OpenAI-compatible ``base_url`` that was never used.  The native SDK picks
+    its host from its own region configuration, so a key issued on the
+    international site failed with ``401`` even though the URL looked right.
+
+    This version talks to the OpenAI-compatible endpoint (``/compatible-mode/v1``)
+    so that the host is fully under our control, and falls back between the
+    Chinese and international gateways automatically.
+
+    Environment variables
+    ---------------------
+    ``DASHSCOPE_API_KEY``
+        Required.  The 百炼 API key.
+    ``DASHSCOPE_BASE_URL``
+        Optional.  Explicit endpoint, e.g.
+        ``https://dashscope.aliyuncs.com/compatible-mode/v1``.  When unset,
+        both gateways are probed and the one that authenticates is used.
+    ``DASHSCOPE_MODEL``
+        Optional.  Defaults to ``qwen-vl-plus`` (the model the upstream
+        pipeline used).
+    """
+
+    #: Candidate gateways, tried in order.
+    DEFAULT_BASE_URLS = (
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    )
+
+    #: Fallback key file, same location the dashscope SDK reads.
+    API_KEY_FILE = os.path.expanduser("~/.dashscope/api_key")
+
+    @classmethod
+    def _api_key_from_file(cls):
+        try:
+            with open(cls.API_KEY_FILE, "rt", encoding="utf-8") as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+
+    def __init__(self, system_prompt=None, model_id=None):
         self.system_prompt = system_prompt or (
             "You are a helpful assistant. I will provide an implicit description of the task. "
             "Your task is to identify and outline the most appropriate region where the object to be replaced is located, "
             "and generate a label for the existing object. Then, generate a clear and explicit description of the new object that will replace it. "
             'Output must strictly follow JSON format: [{"bbox_2d": [x1, y1, x2, y2], "label": "...", "new_object_description": "...", "reasoning_process": "..."}]'
         )
-        self.model_id = model_id
-        
-        self.client = OpenAI(
-            api_key=os.getenv('DASHSCOPE_API_KEY'),
-            # base_url="llama-4-maverick-17b-128e-instruct",
-            base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-            
+        # ``reason_seg.py`` overrides ``sys_prompt`` when the agent starts.
+        self.sys_prompt = self.system_prompt
+        self.model_id = model_id or os.getenv("DASHSCOPE_MODEL", "qwen-vl-plus")
+
+        self.api_key = (
+            os.getenv('DASHSCOPE_API_KEY')
+            or self._api_key_from_file()
         )
+        if not self.api_key:
+            raise ValueError(
+                'DASHSCOPE_API_KEY is not set. Export it before running the '
+                'MLLM-agent pipeline (reason_seg.py), or store it once with '
+                '`python tools/dashscope_probe.py --save-key`.'
+            )
 
-    def reason(self, image, prompt, min_pixels=512*28*28, max_pixels=2048*28*28):
+        self.base_url = os.getenv("DASHSCOPE_BASE_URL") or self.DEFAULT_BASE_URLS[0]
+        self.client = OpenAI(api_key=self.api_key, base_url=self.base_url)
+        # Filled in on the first successful call.
+        self._resolved = False
+        # Guards the mutable gateway state when several requests run in
+        # parallel (``reason_batch``).
+        self._lock = threading.Lock()
+        # Per-request timeout.  The DashScope gateway occasionally holds a
+        # request for 20 s+ while it queues; a bounded timeout keeps the
+        # parallel batch from stalling on a single unlucky view.
+        self.request_timeout = float(os.getenv("DASHSCOPE_TIMEOUT", "60"))
+
+    # ------------------------------------------------------------------ #
+    def _build_messages(self, image, prompt):
         base64_image = encode_image(image)
-
-        # image = base64.b64encode(image.read()).decode("utf-8")
-        
-
-        messages=[
+        return [
             {
                 "role": "system",
-                "content": [{"type":"text","text": self.sys_prompt}]
+                "content": [{"type": "text", "text": self.sys_prompt}],
             },
             {
                 "role": "user",
                 "content": [
-                {"image":  f"data:image/jpeg;base64,{base64_image}"},
-                {"text": prompt}]
-            }
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"},
+                    },
+                    {"type": "text", "text": prompt},
+                ],
+            },
         ]
 
-        response = dashscope.MultiModalConversation.call(
-            api_key = '<Your API Key>',
-            # model = 'llama-4-scout-17b-16e-instruct',
-            model = 'qwen-vl-plus',
-            messages = messages,
-            vl_high_resolution_images=True
+    def _call(self, base_url, messages, max_tokens, timeout=None):
+        client = OpenAI(
+            api_key=self.api_key, base_url=base_url,
+            timeout=timeout if timeout is not None else self.request_timeout,
+            max_retries=0,
         )
+        response = client.chat.completions.create(
+            model=self.model_id,
+            messages=messages,
+            max_tokens=max_tokens,
+        )
+        return response.choices[0].message.content
 
-        print(response.output.choices[0].message.content[0]["text"])
-        return response.output.choices[0].message.content[0]["text"]
+    def reason(self, image, prompt, min_pixels=512*28*28, max_pixels=2048*28*28):
+        """Query the MLLM about one rendered view and return its raw answer."""
+        return self.reason_batch([(image, prompt)])[0]
+
+    def reason_batch(self, items, max_workers: int = 8):
+        """Query the MLLM about several views **in parallel**.
+
+        ``items`` is a list of ``(image_path, prompt)`` pairs; the result is a
+        list with one raw answer per item (in the same order).
+
+        The MLLM call is dominated by network latency (~7 s per view for
+        ``qwen-vl-plus``), not by local compute, so issuing the requests
+        concurrently turns a linear cost into (roughly) the cost of the
+        slowest single request.  The GLSpaG pipeline issues 8 global + up to
+        8 local requests, so this is the difference between ~2 minutes and
+        ~15 seconds.
+
+        Each request keeps the per-request gateway fallback of ``reason()``;
+        the gateway that answered is remembered for the next call.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        if not items:
+            return []
+
+        def _one(item):
+            image, prompt = item
+            messages = self._build_messages(image, prompt)
+            candidates = [self.base_url] + [
+                u for u in self.DEFAULT_BASE_URLS if u != self.base_url
+            ]
+            last_error = None
+            for base_url in candidates:
+                try:
+                    text = self._call(base_url, messages, max_tokens=1024)
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
+                    print(f"[Warning] DashScope call failed on {base_url}: {exc}")
+                    continue
+                with self._lock:
+                    self.base_url = base_url
+                    self.client = OpenAI(api_key=self.api_key, base_url=base_url)
+                    self._resolved = True
+                return text
+            raise RuntimeError(
+                "All DashScope endpoints failed.  Check DASHSCOPE_API_KEY and that "
+                f"model '{self.model_id}' is enabled for the account.  "
+                f"Last error: {last_error}"
+            )
+
+        # A single request needs no thread overhead.
+        if len(items) == 1:
+            return [_one(items[0])]
+
+        workers = max(1, min(max_workers, len(items)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_one, it) for it in items]
+            results = []
+            for fut in futures:
+                results.append(fut.result())
+        return results
+
+    def translate(self, text: str, target: str = "English") -> str:
+        """Translate ``text`` into ``target`` and return the plain result.
+
+        This is used by the interactive viewer for two things:
+
+        * turning a Chinese query into English before handing it to
+          GroundingDINO, whose BERT tokenizer has no Chinese vocabulary, and
+        * turning a Chinese ``label`` produced by the MLLM into English before
+          scoring it with CLIP ViT-B/32 (an English-only model).
+
+        Only the text model is used, so the call is cheap and fast.
+        """
+        prompt = (
+            f"Translate the following text into {target}. "
+            "Reply with the translation only -- no explanation, no quotes, "
+            "no punctuation that was not in the original.\n\n"
+            f"{text}"
+        )
+        messages = [
+            {
+                "role": "system",
+                "content": "You are a precise translation engine.",
+            },
+            {
+                "role": "user",
+                "content": prompt,
+            },
+        ]
+
+        candidates = [self.base_url] + [
+            u for u in self.DEFAULT_BASE_URLS if u != self.base_url
+        ]
+        last_error = None
+        for base_url in candidates:
+            try:
+                out = self._call(base_url, messages, max_tokens=256)
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                print(f"[Warning] DashScope translate failed on {base_url}: {exc}")
+                continue
+            self.base_url = base_url
+            self.client = OpenAI(api_key=self.api_key, base_url=base_url)
+            return (out or "").strip()
+
+        raise RuntimeError(
+            f"All DashScope endpoints failed during translation. Last error: {last_error}"
+        )
 
     def reason_baseline(self, image_paths, prompt, min_pixels=512*28*28, max_pixels=2048*28*28):
         """
@@ -332,8 +518,9 @@ class ReasonModelAPI:
         ]
 
         response = dashscope.MultiModalConversation.call(
-            #若没有配置环境变量， 请用百炼API Key将下行替换为： api_key ="sk-xxx"
-            api_key = 'sk-e56763764b9c493f948f45d2862d49ef',
+            # 若没有配置环境变量，请用百炼 API Key 将下行替换为： api_key="sk-xxx"
+            # 切勿把真实 key 硬编码并提交到仓库。
+            api_key = os.getenv('DASHSCOPE_API_KEY', '<Your API Key>'),
             model = 'qwen-vl-plus',
             messages = messages,
             vl_high_resolution_images=True
@@ -342,14 +529,90 @@ class ReasonModelAPI:
         print(response.output.choices[0].message.content[0]["text"])
         return response.output.choices[0].message.content[0]["text"]
 
+class KIMIAPI:
+    """Moonshot (Kimi) API client used as an alternative MLLM reasoner.
+
+    Mirrors the interface of :class:`ReasonModelAPI` so the two can be swapped
+    in ``reason_seg.py``.  The API key is read from the ``MOONSHOT_API_KEY``
+    environment variable.
+    """
+
+    def __init__(self, system_prompt=None, model_id="moonshot-vl-8b-preview"):
+        self.system_prompt = system_prompt or (
+            "You are a helpful assistant. I will provide an implicit description of the task. "
+            "Your task is to identify and outline the most appropriate region where the object to be replaced is located, "
+            "and generate a label for the existing object. Then, generate a clear and explicit description of the new object that will replace it. "
+            'Output must strictly follow JSON format: [{"bbox_2d": [x1, y1, x2, y2], "label": "...", "new_object_description": "...", "reasoning_process": "..."}]'
+        )
+        self.model_id = model_id
+
+        self.client = OpenAI(
+            api_key=os.getenv("MOONSHOT_API_KEY"),
+            base_url="https://api.moonshot.cn/v1",
+        )
+
+    def reason(self, image, prompt, min_pixels=512 * 28 * 28, max_pixels=2048 * 28 * 28):
+        """Send an image plus a prompt to the Kimi VL model and return the text."""
+        base64_image = encode_image(image)
+
+        messages = [
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": self.system_prompt}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}},
+                    {"type": "text", "text": prompt},
+                ],
+            },
+        ]
+
+        response = self.client.chat.completions.create(
+            model=self.model_id,
+            messages=messages,
+            max_tokens=1024,
+        )
+        text = response.choices[0].message.content
+        print(text)
+        return text
+
+    def translate(self, text: str, target: str = "English") -> str:
+        """Translate ``text`` into ``target`` and return the plain result."""
+        prompt = (
+            f"Translate the following text into {target}. "
+            "Reply with the translation only -- no explanation, no quotes.\n\n"
+            f"{text}"
+        )
+        response = self.client.chat.completions.create(
+            model=self.model_id,
+            messages=[
+                {"role": "system", "content": "You are a precise translation engine."},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=256,
+        )
+        return (response.choices[0].message.content or "").strip()
+
+
 class ReasonModel:
     def __init__(self, system_prompt = 'I am conducting an image editing task. You are a helpful assistant. I will give you a implicit decription. You should outline the position of the most relevant target object that should be edited and output the coordinates, object to be edited, and the specific object label after edit. The object label after edit should be a specific name of certain object, e.g. a bottle of water. The output should be in JSON format: [{"bbox_2d": [], "label": "", "target": ""}].'):
         self.system_prompt = system_prompt
         self.setup_model()
 
     def setup_model(self):
+        if Qwen2_5_VLForConditionalGeneration is None:
+            raise ImportError(
+                "The local Qwen2.5-VL backend is unavailable because the "
+                "transformers Qwen2.5-VL module could not be imported "
+                f"({_QWEN_IMPORT_ERROR}). Use ReasonModelAPI or KIMIAPI "
+                "instead, or upgrade torch to >= 2.1."
+            )
         os.environ["HF_HUB_OFFLINE"] = "1"
-        model_path = "/root/autodl-fs/Qwen2.5-VL-3B-Instruct"
+        model_path = os.environ.get(
+            "QWEN2_5_VL_MODEL_PATH", "/root/autodl-fs/Qwen2.5-VL-3B-Instruct"
+        )
         if not os.path.exists(model_path):
             raise ValueError(f"本地模型路径不存在: {model_path}")
         self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_path,).cuda()
