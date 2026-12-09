@@ -1,0 +1,23 @@
+[33mff6586c[m[33m ([m[1;36mHEAD -> [m[1;32mmain[m[33m)[m 制定 3D 掩码细化方案（基于 GaussianGrouping 与 SAGA 的实现分析）
+[33mf8dbe12[m 用尺度自适应的空间连通域剪枝消除 3D 掩码的边缘噪声高斯
+[33m72fdeb8[m feat: field-modulated silhouettes -- a clean 3D mask with zero cost
+[33ma2aac4f[m feat: drive SAGD with the field boundary (Plan A) -- feasible but a negative result
+[33mbe61c3d[m feat: multi-view voting to tighten the 3D mask selection (with a negative result)
+[33mb4502d6[m docs+feat: trace the threshold -> subset -> silhouette -> SAGD chain and find where it breaks
+[33mb72ba45[m feat: drive SAGD with the external SAM masks the GLSpaG stage already computes
+[33m0ab4e16[m docs: reconcile the Eq. 8 measurement and document the SAGD format bridge
+[33me6df582[m docs: correct the SAGD conclusion by measuring the silhouette path
+[33m912b6e5[m feat: port SAGD and establish why it does not help REALM's 3D masks
+[33m09e17e0[m[33m ([m[1;31morigin/main[m[33m)[m docs: analyze screen-space quantization as the root cause of 3D mask edge jaggedness
+[33mc7de9f1[m Revert "multi-view consistency voting for 3D mask boundary quality"
+[33mbfd625a[m[33m ([m[1;33mtag: pre-3d-mask-revert[m[33m, [m[1;32mbackup-before-revert-bfd625a[m[33m)[m fix: resolve the DashScope model name instead of hard-coding a retired one
+[33mf8a9b3f[m feat: add a "多视角一致性精修" button to the interactive viewer
+[33m3a0d93c[m perf: run the consistency vote on the GPU (3.9x faster, bit-identical)
+[33m560984c[m feat: multi-view consistency voting for 3D mask boundary quality (direction 3)
+[33m1ab4da3[m feat: interactive viewer, GLSpaG integration, and full reproduction
+[33mb6f2498[m[33m ([m[1;31mupstream/main[m[33m, [m[1;31mupstream/HEAD[m[33m)[m fix readme
+[33mbd5f145[m realm readme
+[33m00340b2[m add read me
+[33m91c858e[m REALM open
+[33mc73d3be[m Update README.md
+[33m762e953[m Initial commit

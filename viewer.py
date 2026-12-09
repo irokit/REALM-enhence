@@ -69,6 +69,50 @@ def tensor_to_pil(tensor: torch.Tensor) -> Image.Image:
     return Image.fromarray(to_np(tensor))
 
 
+class _SubsetGaussians:
+    """Read-only view of a subset of a ``GaussianModel``.
+
+    The object inspector renders *only* the selected Gaussians.  Instead of
+    rasterising the whole scene with the opacity of everything else zeroed
+    (which still pays for every Gaussian), this exposes just the indexed
+    tensors with the same interface ``gaussian_renderer.render`` expects.
+    """
+
+    def __init__(self, pc, indices):
+        self._pc = pc
+        self._idx = indices
+        self.active_sh_degree = pc.active_sh_degree
+        self.max_sh_degree = pc.max_sh_degree
+
+    @property
+    def get_xyz(self):
+        return self._pc.get_xyz[self._idx]
+
+    @property
+    def get_features(self):
+        return self._pc.get_features[self._idx]
+
+    @property
+    def get_scaling(self):
+        return self._pc.get_scaling[self._idx]
+
+    @property
+    def get_rotation(self):
+        return self._pc.get_rotation[self._idx]
+
+    @property
+    def get_opacity(self):
+        return self._pc.get_opacity[self._idx]
+
+    @property
+    def get_objects(self):
+        return self._pc.get_objects[self._idx]
+
+    def get_covariance(self, scaling_modifier=1):
+        return self._pc.covariance_activation(
+            self.get_scaling, scaling_modifier, self._pc._rotation[self._idx])
+
+
 # --------------------------------------------------------------------------- #
 # language helpers
 # --------------------------------------------------------------------------- #
@@ -575,6 +619,91 @@ class RealmViewer:
                 cov3D_precomp=None,
             )
         return (img[0].detach().cpu().numpy() > 0.01)
+
+    def render_object_orbit(self, yaw: float, pitch: float, dist: float, size=480,
+                            view_idx: int | None = None, pan: tuple | None = None,
+                            move: tuple | None = None):
+        """Render only the selected Gaussians, orbiting around their centre.
+
+        Unlike the silhouette in ``render_orbit`` (the whole scene rasterised
+        with every other Gaussian's opacity set to zero), the rasteriser here
+        receives *only* the selected Gaussians, so the cost scales with the
+        size of the selected object and nothing else can contribute colour.
+
+        The camera is fitted to the object: it starts at
+        ``radius / tan(fov/2)`` from the object centre and is then rotated
+        with the same yaw/pitch convention as the scene orbit camera.
+        """
+        from scene.cameras import MiniCam
+        from utils.graphics_utils import getWorld2View2, getProjectionMatrix
+        import math
+
+        if self._active_mask3d is None:
+            return None
+        indices = torch.nonzero(self._active_mask3d > 0.5, as_tuple=False).flatten()
+        if indices.numel() == 0:
+            return None
+
+        if view_idx is None:
+            view_idx = self.current_view_idx
+        ref = self.views[view_idx]
+        aspect = ref.image_height / ref.image_width
+        W = int(size)
+        H = max(1, int(round(W * aspect)))
+
+        xyz = self.gaussians.get_xyz[indices].detach()
+        centre_t = xyz.mean(dim=0)
+        # The 98th percentile ignores far-away sprinkles when fitting the view.
+        radius = float(torch.quantile((xyz - centre_t).norm(dim=1), 0.98).item())
+        radius = max(radius, 1e-3)
+        # Camera math below is numpy (same convention as ``_orbit_camera``).
+        centre = centre_t.cpu().numpy()
+
+        R_c2w, _ = self._orbit_camera(view_idx)
+        right0, down0 = R_c2w[:, 0], R_c2w[:, 1]
+        forward0 = R_c2w[:, 2]
+        up = -down0
+        fov = min(ref.FoVx, ref.FoVy)
+        base = 1.5 * radius / math.tan(fov * 0.5)
+
+        # Start looking at the object from the captured view's direction.
+        C_new = centre - forward0 * base
+        R_yaw = _axis_angle(up, -yaw)
+        R_pitch = _axis_angle(right0, pitch)
+        offset = R_pitch @ (R_yaw @ (C_new - centre))
+        C_new = centre + offset
+        R_new = R_pitch @ (R_yaw @ R_c2w)
+        right = R_new[:, 0]
+        if dist != 1.0:
+            C_new = centre + (C_new - centre) * dist
+        if pan is not None:
+            C_new = C_new + right * float(pan[0]) + up * float(pan[1])
+        if move is not None:
+            mv_f, mv_r, mv_u = (float(v) for v in move)
+            C_new = C_new + R_new[:, 2] * mv_f + right * mv_r + up * mv_u
+
+        R_w2c = R_new.T
+        t = -R_w2c @ C_new
+        w2v = getWorld2View2(R=R_new, t=t, translate=np.array([0.0, 0.0, 0.0]), scale=1.0)
+        wvt = torch.tensor(w2v).transpose(0, 1).cuda()
+        proj = getProjectionMatrix(
+            znear=0.01, zfar=100.0, fovX=ref.FoVx, fovY=ref.FoVy
+        ).transpose(0, 1).cuda()
+        full = (wvt.unsqueeze(0).bmm(proj.unsqueeze(0))).squeeze(0)
+        cam = MiniCam(W, H, ref.FoVy, ref.FoVx, 0.01, 100.0, wvt, full)
+
+        subset = _SubsetGaussians(self.gaussians, indices)
+        # White background: the object is usually dark, so it stays readable
+        # from every angle (the scene backdrop may be black).
+        bg = torch.ones(3, dtype=torch.float32, device=self.device)
+        with torch.no_grad():
+            out = render(cam, subset, self.pipeline, bg)
+        return {
+            "render": out["render"],
+            "n_gaussians": int(indices.numel()),
+            "centre": centre.tolist(),
+            "radius": radius,
+        }
 
     # ------------------------------------------------------------------ #
     # querying
@@ -1399,6 +1528,78 @@ class RealmViewer:
                 selected_views.append(cam)
                 selected_masks.append(mask.clone().cpu())
 
+        return self._optimise_mask3d(mask3d, selected_views, selected_masks, itr_finetune)
+
+    def _refine_ids_with_sam(self, ids, mask3d, view_idx, n_cluster=24, itr_finetune=50):
+        """Use ID projections as SAM prompts, without language inference."""
+        import cv2
+
+        reps = self._kmeans_representatives(
+            self.scene.getTrainCameras(), n_cluster=n_cluster, seed=0)
+        # Include the displayed camera even when clustering did not select it.
+        current = self.views[view_idx]
+        if all(cam is not current for cam in reps):
+            reps = list(reps) + [current]
+        selected_views, selected_masks = [], []
+        for target_id in ids:
+            candidates = []
+            for cam in reps:
+                with torch.no_grad():
+                    pkg = render(cam, self.gaussians, self.pipeline, self.background)
+                    pred = self.classifier(pkg["render_object"]).argmax(dim=0)
+                projection = (pred == target_id).detach().cpu().numpy().astype(np.uint8)
+                # Detached ID noise must not inflate the SAM box to the full image.
+                count, labels, stats, _ = cv2.connectedComponentsWithStats(projection, 8)
+                if count <= 1:
+                    continue
+                component = 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())
+                area = int(stats[component, cv2.CC_STAT_AREA])
+                if area < 16:
+                    continue
+                component_mask = (labels == component).astype(np.uint8)
+                candidates.append((area, cam, component_mask))
+            candidates.sort(key=lambda item: -item[0])
+            for _, cam, projection in candidates[:8]:
+                with torch.no_grad():
+                    rgb = render(cam, self.gaussians, self.pipeline, self.background)["render"]
+                    ys, xs = np.nonzero(projection)
+                    height, width = projection.shape
+                    padding = max(2, round(0.05 * max(xs.max() - xs.min(), ys.max() - ys.min())))
+                    box = np.array([max(0, xs.min() - padding), max(0, ys.min() - padding),
+                                    min(width - 1, xs.max() + padding),
+                                    min(height - 1, ys.max() + padding)], dtype=np.float32)
+                    distance = cv2.distanceTransform(
+                        np.pad(projection, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+                    py, px = np.unravel_index(distance.argmax(), distance.shape)
+                    self.sam_predictor.set_image(to_np(rgb))
+                    masks, scores, _ = self.sam_predictor.predict(
+                        point_coords=np.array([[px, py]], dtype=np.float32),
+                        point_labels=np.array([1], dtype=np.int32),
+                        box=box, multimask_output=True)
+                # Pick the proposal that best agrees with the selected instance.
+                masks = np.asarray(masks, dtype=bool)
+                intersection = (masks & projection.astype(bool)).sum(axis=(1, 2))
+                union = (masks | projection.astype(bool)).sum(axis=(1, 2))
+                best = int(np.argmax(intersection / np.maximum(union, 1)))
+                mask = masks[best]
+                if not mask[py, px] or intersection[best] == 0:
+                    continue
+                selected_views.append(cam)
+                selected_masks.append(torch.from_numpy(mask.copy()))
+        # For multiple IDs, merge per-view SAM masks before fitting their union.
+        merged = {}
+        for cam, mask in zip(selected_views, selected_masks):
+            key = id(cam)
+            if key in merged:
+                merged[key][1] |= mask
+            else:
+                merged[key] = [cam, mask.clone()]
+        return self._optimise_mask3d(
+            mask3d, [item[0] for item in merged.values()],
+            [item[1] for item in merged.values()], itr_finetune)
+
+    def _optimise_mask3d(self, mask3d, selected_views, selected_masks, itr_finetune=50):
+        """Shared Eq. 8 fitting for language and ID-prompted SAM masks."""
         if not selected_views:
             return 0
 
@@ -1452,12 +1653,12 @@ class RealmViewer:
     # ------------------------------------------------------------------ #
     # id inspection
     # ------------------------------------------------------------------ #
-    def highlight_ids(self, ids: list, view_idx: int | None = None):
+    def highlight_ids(self, ids: list, view_idx: int | None = None, glspag: bool = False):
         """Render ``view_idx`` with the given 3D object ids highlighted in red.
 
         This is what the "当前视角中的 3D 物体 id" table uses: clicking an id
-        highlights exactly that object in the *selected object* panel, without
-        going through the (paid) MLLM path.
+        highlights that object without MLLM calls. With ``glspag=True``,
+        ID projections prompt SAM in multiple views before Eq. 8 refinement.
 
         Returns a dict with the highlighted ``overlay`` image, the ids that
         were actually found in the view and their pixel statistics.
@@ -1484,6 +1685,8 @@ class RealmViewer:
                 "ids": [],
                 "missing": [],
                 "pixels": 0,
+                "glspag": False,
+                "n_local_views": 0,
             }
 
         mask = torch.zeros_like(pred_obj, dtype=torch.bool)
@@ -1498,8 +1701,20 @@ class RealmViewer:
 
         # Also activate the *3D* mask of this id so that the free-orbit
         # camera shows the object's true 3D extent from any viewpoint.
+        n_local = 0
         if wanted:
-            self.set_active_ids(wanted)
+            coarse = self.set_active_ids(wanted)
+            if glspag:
+                n_local = self._refine_ids_with_sam(wanted, coarse, view_idx)
+                if n_local and self._last_mask3d is not None:
+                    refined = self._last_mask3d
+                    if self.prune_masks:
+                        refined = self.prune_mask_components(refined)
+                    self._active_mask3d = refined
+                    with torch.no_grad():
+                        pkg = render_mask(view, self.gaussians, self.pipeline,
+                                          self.background, refined)
+                    mask_np = pkg["render"][0].detach().cpu().numpy() > 0.5
         else:
             self.clear_active_mask()
 
@@ -1509,6 +1724,9 @@ class RealmViewer:
             "ids": [i for i in wanted if i not in missing],
             "missing": missing,
             "pixels": int(mask_np.sum()),
+            "glspag": bool(n_local),
+            "n_local_views": n_local,
+            "refinement_requested": glspag,
         }
 
 
@@ -1565,7 +1783,7 @@ def build_app(viewer: RealmViewer):
         """Highlight one or more 3D object ids in the selected-object panel.
 
         Called when the user clicks a row in the "当前视角中的 3D 物体 id"
-        table.  This bypasses the MLLM entirely, so it is free and instant.
+        table. Optional GLSpaG refinement uses ID-prompted SAM without MLLM calls.
         """
         data = request.get_json(force=True) or {}
         raw_ids = data.get("ids")
@@ -1580,7 +1798,8 @@ def build_app(viewer: RealmViewer):
 
         try:
             with lock:
-                res = viewer.highlight_ids(list(raw_ids), view_idx=view_idx)
+                res = viewer.highlight_ids(list(raw_ids), view_idx=view_idx,
+                                           glspag=bool(data.get("glspag", False)))
         except Exception as exc:  # pragma: no cover
             return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 500
 
@@ -1590,6 +1809,9 @@ def build_app(viewer: RealmViewer):
             "ids": res["ids"],
             "missing": res["missing"],
             "pixels": res["pixels"],
+            "glspag": res["glspag"],
+            "n_local_views": res["n_local_views"],
+            "refinement_requested": res.get("refinement_requested", False),
         })
 
     @app.route("/api/query", methods=["POST"])
@@ -1640,7 +1862,13 @@ def build_app(viewer: RealmViewer):
         with lock:
             viewer.prune_masks = prune
             if ids:
-                viewer.set_active_ids(list(ids), prune=prune)
+                if (viewer._last_mask3d is not None and
+                        set(map(int, ids)) == set(viewer._active_ids)):
+                    mask = viewer._last_mask3d
+                    viewer._active_mask3d = (viewer.prune_mask_components(mask)
+                                             if prune else mask)
+                else:
+                    viewer.set_active_ids(list(ids), prune=prune)
         return jsonify({"ok": True, "prune": prune})
 
     @app.route("/api/clear_mask", methods=["POST"])
@@ -1653,6 +1881,7 @@ def build_app(viewer: RealmViewer):
     @app.route("/api/orbit", methods=["POST"])
     def orbit():
         data = request.get_json(force=True) or {}
+        object_only = bool(data.get("object_only", False))
         yaw = float(data.get("yaw", 0.0))
         pitch = float(data.get("pitch", 0.0))
         dist = float(data.get("dist", 1.0))
@@ -1670,11 +1899,20 @@ def build_app(viewer: RealmViewer):
 
         try:
             with lock:
-                out = viewer.render_orbit(yaw, pitch, dist, size=size,
-                                          view_idx=view_idx,
-                                          pan=(float(pan[0]), float(pan[1])),
-                                          move=(float(move[0]), float(move[1]),
-                                                float(move[2])))
+                if object_only:
+                    out = viewer.render_object_orbit(
+                        yaw, pitch, dist, size=size, view_idx=view_idx,
+                        pan=(float(pan[0]), float(pan[1])),
+                        move=(float(move[0]), float(move[1]), float(move[2])))
+                else:
+                    out = viewer.render_orbit(yaw, pitch, dist, size=size,
+                                              view_idx=view_idx,
+                                              pan=(float(pan[0]), float(pan[1])),
+                                              move=(float(move[0]), float(move[1]),
+                                                    float(move[2])))
+            if out is None:
+                rgb = Image.new("RGB", (size, int(size * 0.75)))
+                return jsonify({"rgb": to_jpeg_bytes(rgb, quality), "empty": True})
         except Exception as exc:  # pragma: no cover
             return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 500
 
@@ -1683,7 +1921,11 @@ def build_app(viewer: RealmViewer):
             encoded = to_png_bytes(img)
         else:
             encoded = to_jpeg_bytes(img, quality=quality)
-        return jsonify({"rgb": encoded})
+        payload = {"rgb": encoded}
+        if object_only:
+            payload["n_gaussians"] = out["n_gaussians"]
+            payload["radius"] = out["radius"]
+        return jsonify(payload)
 
     @app.route("/api/set_view", methods=["POST"])
     def set_view():
@@ -1830,9 +2072,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .stat b { color:var(--fg); font-weight:600; }
   .orbit { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
   /* ---- 轨道相机交互 ---- */
-  #img_orbit { cursor:grab; touch-action:none; user-select:none; }
-  #img_orbit.dragging { cursor:grabbing; }
+  .orbitimg { cursor:grab; touch-action:none; user-select:none; }
+  .orbitimg.dragging { cursor:grabbing; }
   #img_orbit.keyboard { cursor:move; }
+  /* 物体视察视口的角标：显示高斯数量，未选物体时给出提示。 */
+  .imgs .objbadge { position:absolute; right:6px; top:6px; max-width:calc(100% - 12px);
+                    padding:4px 8px; border-radius:6px; pointer-events:none;
+                    background:rgba(255,255,255,.92); border:1px solid var(--line);
+                    color:var(--dim); font-size:11.5px; }
+  .imgs .objbadge.on { color:var(--accent); border-color:rgba(232,65,44,.45); }
   /* ---- WASD 键位提示 ---- */
   .keyhint { margin-top:6px; color:var(--dim); font-size:11.5px; line-height:1.6;
              opacity:.35; transition:opacity .18s ease; }
@@ -1894,21 +2142,22 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="panel viewports" style="margin-bottom:0">
       <div class="imgs">
         <figure>
-          <img id="img_rgb">
-          <figcaption class="cap">渲染 RGB</figcaption>
+          <img id="img_overlay">
+          <figcaption class="cap">选中物体（红色高亮）</figcaption>
+          <div class="maskbadge" id="maskbadge"></div>
         </figure>
         <figure>
           <img id="img_feat">
           <figcaption class="cap">特征场（PCA 可视化）</figcaption>
         </figure>
         <figure>
-          <img id="img_overlay">
-          <figcaption class="cap">选中物体（红色高亮）</figcaption>
+          <img id="img_obj" class="orbitimg">
+          <figcaption class="cap">选中 3DGS 实例（仅渲染选中高斯 · 绕物体中心轨道）</figcaption>
+          <div class="objbadge" id="objbadge">选择一个物体后可查看</div>
         </figure>
         <figure>
-          <img id="img_orbit">
+          <img id="img_orbit" class="orbitimg">
           <figcaption class="cap">自由轨道相机</figcaption>
-          <div class="maskbadge" id="maskbadge"></div>
           <div class="keyhint" id="keyhint">
             <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 前后左右移动 ·
             <kbd>Q</kbd><kbd>E</kbd> 升降 · <kbd>Shift</kbd> 加速 ·
@@ -2012,7 +2261,7 @@ addChips(CHIPS_ZH);
 /* ------------------------------------------------------------------ *
  * 右栏高度跟随左栏
  * ------------------------------------------------------------------ *
- * 左栏是四个可视化视口（统计条 + RGB/特征场 + 选中物体/轨道相机），
+ * 左栏是四个可视化视口（统计条 + 选中物体/特征场 + 选中 3DGS/轨道相机），
  * 右栏由 4 个板块组成。这里在运行时测量左栏的实际高度，按比例分配给
  * 4 个板块（写进 --r1..--r4），每个板块内部自己滚动，于是：
  *   - 两栏底边严格对齐；
@@ -2157,7 +2406,6 @@ syncAsideHeight();
 
 async function refresh() {
   const r = await fetch('/api/state').then(x => x.json());
-  $('img_rgb').src = r.rgb;
   $('img_feat').src = r.feature;
   // 选中物体面板常态化显示：没有选中物体时就是普通渲染图（无红色高亮）。
   $('img_overlay').src = r.overlay || r.rgb;
@@ -2193,12 +2441,24 @@ function clearHighlight() {
   if (b) { b.classList.remove('on'); b.textContent = ''; }
   // 通知后端清掉 3D 掩码，轨道相机恢复普通 RGB。
   fetch('/api/clear_mask', { method:'POST' }).catch(() => {});
+  // 物体视察视口没有可显示的高斯了：清空图像并回到空状态提示。
+  objState.yaw = 0; objState.pitch = 0; objState.dist = 1;
+  objState.panR = 0; objState.panU = 0;
+  objImg.removeAttribute('src');
+  setObjBadge(null);
 }
 
+let highlightBusy = false;
 async function highlightId(id) {
+  if (highlightBusy) return;
+  highlightBusy = true;
+  const useGlspag = $('glspag').checked;
+  setStatus(useGlspag ? `正在对 #${id} 进行多视角 SAM 分割和 3D 精修…` : `正在高亮 #${id}…`);
+  try {
   const r = await fetch('/api/highlight', { method:'POST',
     headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({ ids: [id], view_idx: +$('view_idx').value || 0 }) });
+    body: JSON.stringify({ ids: [id], view_idx: +$('view_idx').value || 0,
+      glspag: useGlspag, prune: $('prune_mask').checked }) });
   const j = await r.json();
   if (j.error) { setStatus(`<span class="warn">${j.error}</span>`); return; }
 
@@ -2218,9 +2478,21 @@ async function highlightId(id) {
       `<span class="ok">已高亮 3D id #${id}</span>` +
       ` · <span class="dim">${j.pixels} 像素</span>`);
   }
-  setMaskBadge('#' + id, false);
-  // 轨道相机重绘，显示该 id 的 3D 掩码。
+  if (j.glspag) {
+    setStatus(`<span class="ok">#${id} 已完成 GLSpaG 局部精修</span>` +
+      ` · ${j.n_local_views} 个 SAM 视角 · ${j.pixels} 像素`);
+  } else if (j.refinement_requested) {
+    setStatus(`<span class="warn">#${id} 没有可用的 SAM 精修视角，保留粗掩码</span>`);
+  }
+  setMaskBadge('#' + id, j.glspag, true);
+  // 轨道相机重绘，显示该 id 的 3D 掩码；物体视察视口重新以物体中心架设。
   orbitThrottled(480, 90);
+  refreshObjectOrbit();
+  } catch (err) {
+    setStatus('ID 选择失败：' + err.message);
+  } finally {
+    highlightBusy = false;
+  }
 }
 
 // 点击 id 表格中的任意一行
@@ -2275,6 +2547,7 @@ async function query() {
   setMaskBadge(ids, j.glspag);
   // 轨道相机需要重绘，才能带上 3D 掩码的红色高亮。
   orbitThrottled(480, 90);
+  refreshObjectOrbit();
 }
 
 /* 切换「清理孤立碎片」后，重新对当前选择应用一次 */
@@ -2294,13 +2567,14 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 /* 3D 掩码状态徽标 */
-function setMaskBadge(ids, isGlspag) {
+function setMaskBadge(ids, isGlspag, idPrompted = false) {
   const b = $('maskbadge');
   if (!b) return;
   if (!ids || ids === '—') { b.classList.remove('on'); b.textContent = ''; return; }
   b.classList.add('on');
   b.textContent = `3D 掩码已高亮 ${ids}` +
-    (isGlspag ? '（GLSpaG 全局投票 + 局部精修，轨道相机显示其 3D 范围）'
+    (isGlspag ? (idPrompted ? '（ID 投影提示 SAM + GLSpaG 局部精修）'
+                           : '（GLSpaG 全局投票 + 局部精修，轨道相机显示其 3D 范围）')
               : '（轨道相机显示其 3D 范围）');
 }
 
@@ -2578,6 +2852,94 @@ orbitImg.addEventListener('touchend', () => {
   dragging = false; draggingNow = false; pinchStart = null;
 });
 
+/* ---------------- 物体视察相机 ----------------
+ * 只渲染选中的高斯，轨道中心是这组高斯的中心（后端按 98% 分位数半径
+ * 自动取景）。交互只需要旋转 / 缩放 / 平移，不需要 WASD 自由飞行。
+ */
+const objImg = $('img_obj');
+const objState = { yaw: 0, pitch: 0, dist: 1, panR: 0, panU: 0 };
+let objInFlight = false, objQueued = false;
+let objDragging = false, objPan = false, objLastX = 0, objLastY = 0, objLastSent = 0;
+
+async function objOrbit(size = 480, quality = 86) {
+  const body = { yaw: objState.yaw, pitch: objState.pitch, dist: objState.dist,
+                 pan: [objState.panR, objState.panU], move: [0, 0, 0],
+                 view_idx: +$('view_idx').value || 0, object_only: true,
+                 size: size, quality: quality };
+  try {
+    const r = await fetch('/api/orbit', { method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (j.error) return;
+    objImg.src = j.rgb;
+    setObjBadge(j);
+  } catch (e) { /* 忽略网络抖动 */ }
+}
+
+async function objOrbitThrottled(size = 480, quality = 86) {
+  if (objInFlight) { objQueued = true; return; }
+  objInFlight = true;
+  try {
+    await objOrbit(size, quality);
+  } finally {
+    objInFlight = false;
+    if (objQueued) { objQueued = false; await objOrbitThrottled(size, quality); }
+  }
+}
+
+function scheduleObjOrbit() {
+  const now = Date.now();
+  if (now - objLastSent < 55) return;
+  objLastSent = now;
+  objOrbitThrottled(objDragging ? 320 : 480, objDragging ? 65 : 88);
+}
+
+const objSensYaw = () => Math.PI / Math.max(120, objImg.clientWidth || 400);
+const objSensPitch = () => (Math.PI / 2) / Math.max(120, objImg.clientHeight || 300);
+
+objImg.addEventListener('mousedown', e => {
+  e.preventDefault();
+  objDragging = true;
+  objPan = e.button !== 0;
+  objLastX = e.clientX; objLastY = e.clientY;
+  objImg.classList.add('dragging');
+});
+objImg.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('mousemove', e => {
+  if (!objDragging) return;
+  const dx = e.clientX - objLastX, dy = e.clientY - objLastY;
+  objLastX = e.clientX; objLastY = e.clientY;
+  if (objPan) {
+    const s = 0.004 * objState.dist;
+    objState.panR -= dx * s;
+    objState.panU += dy * s;
+  } else {
+    objState.yaw += dx * objSensYaw();
+    objState.pitch -= dy * objSensPitch();
+  }
+  scheduleObjOrbit();
+});
+window.addEventListener('mouseup', () => {
+  if (!objDragging) return;
+  objDragging = false;
+  objImg.classList.remove('dragging');
+  objLastSent = 0;
+  objOrbitThrottled(480, 88);
+});
+objImg.addEventListener('wheel', e => {
+  e.preventDefault();
+  objState.dist *= e.deltaY > 0 ? 1.08 : 0.92;
+  if (!isFinite(objState.dist) || objState.dist <= 0) objState.dist = 1e-3;
+  scheduleObjOrbit();
+}, { passive: false });
+
+/* 选择变化后，以新物体中心重新架设轨道相机。 */
+function refreshObjectOrbit() {
+  objState.yaw = 0; objState.pitch = 0; objState.dist = 1;
+  objState.panR = 0; objState.panU = 0;
+  objOrbitThrottled(480, 88);
+}
+
 /* --- 视角编号变化 -> 刷新主图 + 复位轨道相机 --- */
 $('view_idx').addEventListener('change', async () => {
   await fetch('/api/set_view', { method:'POST',
@@ -2589,6 +2951,7 @@ $('view_idx').addEventListener('change', async () => {
   keysDown.clear();
   await refresh();
   orbitThrottled(480, 90);
+  objOrbitThrottled(480, 88);
 });
 
 /* 首屏渲染一次轨道视角，避免出现空白占位图 */
