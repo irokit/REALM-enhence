@@ -231,6 +231,11 @@ class RealmViewer:
         self._last_mask3d = None
         # Whether to drop spatially detached fragments of the 3D mask.
         self.prune_masks = True
+        # Confidence threshold applied to the class softmax when building a
+        # 3D mask (paper Eq. 6 uses argmax, i.e. an implicit 0.5 cut).  The
+        # viewer exposes it as a slider so the mask's confidence range can be
+        # tuned live.
+        self.mask_threshold = 0.5
         # How many MLLM requests may be in flight at once.  The GLSpaG
         # pipeline issues 8 global + up to 8 local requests; they are
         # network-bound, so running them concurrently is what removes the
@@ -555,6 +560,8 @@ class RealmViewer:
                 # too.  The final clamp happens later, in ``tensor_to_pil``.
                 mt = torch.from_numpy(m.astype(np.float32)).to(self.device)
                 rgb = out["render"]
+                # Same red as the 2D overlay (overlay_mask's default colour):
+                # the mask highlight stays red, only the UI chrome is blue.
                 col = torch.tensor([1.0, 0.157, 0.157], device=rgb.device,
                                    dtype=rgb.dtype).view(3, 1, 1)
                 blended = rgb * (1 - mt.unsqueeze(0)) + \
@@ -1199,16 +1206,22 @@ class RealmViewer:
     # ------------------------------------------------------------------ #
     # GLSpaG: Global-to-Local Spatial Grounding (paper Sec. 3.3 / 3.4)
     # ------------------------------------------------------------------ #
-    def mask3d_for_ids(self, ids: list) -> torch.Tensor:
+    def mask3d_for_ids(self, ids: list, threshold: float | None = None) -> torch.Tensor:
         """Build the 3D Gaussian mask of the given instance ids (paper Eq. 6).
 
-        ``M_3D_i = 1`` iff ``argmax_k CLS(f_i) == ID_y`` -- i.e. the Gaussian's
-        instance feature is classified into the target instance.  This is the
-        *coarse* 3D mask; the local stage refines it afterwards.
+        ``M_3D_i = 1`` iff ``CLS(f_i) == ID_y`` with softmax confidence above
+        ``threshold`` -- i.e. the Gaussian's instance feature is classified
+        into the target instance.  This is the *coarse* 3D mask; the local
+        stage refines it afterwards.
+
+        ``threshold`` defaults to ``self.mask_threshold`` (0.5 == argmax).
+        Lowering it admits Gaussians the classifier is less sure about,
+        raising it keeps only the confident core of the object.
         """
         if not len(ids):
             return torch.zeros(self.gaussians.get_xyz.shape[0],
                                dtype=torch.float32, device=self.device)
+        thr = self.mask_threshold if threshold is None else float(threshold)
         with torch.no_grad():
             logits3d = self.classifier(self.gaussians._objects_dc.permute(2, 0, 1))
             # ``logits3d`` is (num_classes, N, 1) -> softmax over the class axis.
@@ -1219,7 +1232,7 @@ class RealmViewer:
                 i = int(i)
                 if i < 0 or i >= prob3d.shape[0]:
                     continue
-                mask |= prob3d[i, :, 0] > 0.5
+                mask |= prob3d[i, :, 0] > thr
             return mask.reshape(-1).float()
 
     def _kmeans_representatives(self, views, n_cluster: int = 24, seed: int = 0):
@@ -1795,6 +1808,9 @@ def build_app(viewer: RealmViewer):
         prune = data.get("prune")
         if prune is not None:
             viewer.prune_masks = bool(prune)
+        threshold = data.get("threshold")
+        if threshold is not None:
+            viewer.mask_threshold = min(1.0, max(0.0, float(threshold)))
 
         try:
             with lock:
@@ -1870,6 +1886,47 @@ def build_app(viewer: RealmViewer):
                 else:
                     viewer.set_active_ids(list(ids), prune=prune)
         return jsonify({"ok": True, "prune": prune})
+
+    @app.route("/api/mask_threshold", methods=["POST"])
+    def mask_threshold():
+        """Set the 3D-mask confidence threshold and rebuild the selection.
+
+        The slider in the query panel drives this: dragging it re-derives the
+        coarse mask of the currently selected ids with the new cut, so the
+        highlighted object and its inspector update live.
+        """
+        data = request.get_json(force=True) or {}
+        thr = min(1.0, max(0.0, float(data.get("threshold", 0.5))))
+        ids = [int(i) for i in (data.get("ids") or [])]
+        view_idx = int(data.get("view_idx", viewer.current_view_idx))
+        if data.get("prune") is not None:
+            viewer.prune_masks = bool(data["prune"])
+        payload = {"threshold": thr, "ids": ids}
+        try:
+            with lock:
+                viewer.mask_threshold = thr
+                if ids:
+                    # Rebuilds the mask from the classifier probabilities at
+                    # the new cut.
+                    res = viewer.highlight_ids(ids, view_idx=view_idx)
+                    # Show the *3D* mask (not the instance-id map) in the
+                    # overlay, so the slider's effect is visible in 2D too.
+                    if viewer._active_mask3d is not None:
+                        with torch.no_grad():
+                            pkg = render_mask(viewer.views[view_idx], viewer.gaussians,
+                                              viewer.pipeline, viewer.background,
+                                              viewer._active_mask3d)
+                        m3d = pkg["render"][0].detach().cpu().numpy() > 0.5
+                        payload["overlay"] = to_png_bytes(overlay_mask(res["rgb"], m3d))
+                        payload["pixels"] = int(m3d.sum())
+                    else:
+                        payload["overlay"] = to_png_bytes(res["overlay"])
+                        payload["pixels"] = res["pixels"]
+                else:
+                    viewer.clear_active_mask()
+        except Exception as exc:  # pragma: no cover
+            return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 500
+        return jsonify(payload)
 
     @app.route("/api/clear_mask", methods=["POST"])
     def clear_mask():
@@ -1959,7 +2016,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <style>
   :root {
     --bg: #f4f6fa; --panel: #ffffff; --line: #dde2ea;
-    --fg: #1b1f27; --dim: #6a7383; --accent: #e8412c; --ok: #0f9d63;
+    --fg: #1b1f27; --dim: #6a7383; --accent: #2563eb; --ok: #2563eb;
     --hover: #eef1f6; --field: #fbfcfe;
     /* 板块之间的缝隙。JS 里算板块高度时也用这个值，两边必须一致。 */
     --gap: 8px;
@@ -1991,8 +2048,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
    */
   aside { height:var(--aside-max, auto); overflow:hidden;
           display:grid; gap:var(--gap);
-          grid-template-rows:var(--r1,auto) var(--r2,auto)
-                          var(--r3,auto) var(--r4,auto); }
+          grid-template-rows:var(--r1,auto) var(--r2,auto) var(--r3,auto); }
   aside > .panel { display:flex; flex-direction:column; min-height:0;
                    overflow:hidden; margin:0 !important; }
   /* 板块标题固定，body 区域可滚动。 */
@@ -2017,7 +2073,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .imgs { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
   .imgs figure { margin:0; position:relative; }
   .imgs img { width:100%; border-radius:8px; display:block; background:#e9edf3;
-              aspect-ratio:986 / 728; object-fit:cover; }
+              aspect-ratio:986 / 620; object-fit:cover; }
   /* 视口板块本身内边距收紧，省出空间给图像本身。 */
   .panel.viewports { padding:8px; }
   /* 标题 / 徽标浮在图像下方，不占用额外行高 —— 这样 2x2 的四格
@@ -2042,7 +2098,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     border-radius:7px; padding:7px 9px; font-size:13.5px; font-family:inherit;
   }
   input:focus, select:focus, textarea:focus {
-    outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(232,65,44,.12);
+    outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(37,99,235,.12);
   }
   textarea { min-height:72px; resize:vertical; font-family:ui-monospace,Menlo,monospace; font-size:12px; }
   button { cursor:pointer; background:var(--hover); border-color:var(--line); color:var(--fg); }
@@ -2056,9 +2112,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   table { width:100%; border-collapse:collapse; font-size:12.5px; }
   th,td { text-align:left; padding:5px 6px; border-bottom:1px solid var(--line); }
   th { color:var(--dim); font-weight:500; }
-  /* 「本次选择结果」是键值表：固定首列宽度并禁止换行。
-     否则「检测框」右边的长 JSON 会把首列挤到最小宽度，而中文的最小
-     内容宽度只有一个字，于是「检测框」被压成竖排的一列。 */
+  /* 键值表（如选择结果）固定首列宽度并禁止换行，避免长 JSON 把首列
+     挤到最小宽度、把中文标签压成竖排。 */
   table.kv { table-layout:fixed; }
   table.kv td.k { width:78px; white-space:nowrap; color:var(--dim); }
   table.kv td.v { word-break:break-word; }
@@ -2067,6 +2122,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .scroll { max-height:290px; overflow:auto; }
   .hint { color:var(--dim); font-size:12px; margin-top:6px; }
   .ok { color:var(--ok); } .warn { color:#d97706; }
+  /* 置信度滑块：用强调色统一轨道与滑块，而不是浏览器默认的蓝/灰。 */
+  input[type=range] { width:100%; -webkit-appearance:none; appearance:none;
+                      height:4px; border-radius:2px; background:#cdd4de;
+                      outline:none; margin:2px 0 0; padding:0; border:none; }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; appearance:none;
+                      width:14px; height:14px; border-radius:50%;
+                      background:var(--accent); border:2px solid #fff;
+                      box-shadow:0 1px 3px rgba(0,0,0,.3); cursor:pointer; }
+  input[type=range]::-moz-range-thumb { width:12px; height:12px; border-radius:50%;
+                      background:var(--accent); border:2px solid #fff;
+                      box-shadow:0 1px 3px rgba(0,0,0,.3); cursor:pointer; }
   .dim { color:var(--dim); }
   .stat { display:flex; gap:12px; flex-wrap:wrap; color:var(--dim); font-size:12.5px; }
   .stat b { color:var(--fg); font-weight:600; }
@@ -2080,7 +2146,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
                     padding:4px 8px; border-radius:6px; pointer-events:none;
                     background:rgba(255,255,255,.92); border:1px solid var(--line);
                     color:var(--dim); font-size:11.5px; }
-  .imgs .objbadge.on { color:var(--accent); border-color:rgba(232,65,44,.45); }
+  .imgs .objbadge.on { color:var(--accent); border-color:rgba(37,99,235,.45); }
   /* ---- WASD 键位提示 ---- */
   .keyhint { margin-top:6px; color:var(--dim); font-size:11.5px; line-height:1.6;
              opacity:.35; transition:opacity .18s ease; }
@@ -2105,13 +2171,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
   /* ---- 3D 掩码状态徽标 ---- */
   /* 浮在轨道相机图像顶部（.imgs .maskbadge 定位在图像上方）。 */
   .maskbadge { display:none; padding:4px 8px; border-radius:6px;
-               background:rgba(255,255,255,.92); border:1px solid rgba(232,65,44,.45);
+               background:rgba(255,255,255,.92); border:1px solid rgba(37,99,235,.45);
                color:var(--accent); font-size:11.5px; }
   .maskbadge.on { display:block; }
   /* ---- 可点击的 3D 物体 id 列表 ---- */
   #idlist tr { cursor:pointer; }
   #idlist tr:hover { background:var(--hover); }
-  #idlist tr.active { background:rgba(232,65,44,.12); }
+  #idlist tr.active { background:rgba(37,99,235,.12); }
   #idlist tr.active td:first-child { color:var(--accent); font-weight:700; }
   #idlist tr.active td:first-child::before {
     content:"\25CF"; color:var(--accent); margin-right:4px; font-size:9px; vertical-align:middle;
@@ -2194,18 +2260,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <em>只保留空间上连通的物体本体，去掉远处散落的高斯</em>
           </span>
         </label>
+        <label for="confidence">3D 掩码置信度阈值
+          <span id="confidence_val" class="dim">0.50</span></label>
+        <input id="confidence" type="range" min="0.05" max="0.95" step="0.05" value="0.5">
+        <div class="hint">调低会纳入分类器不太确定的高斯（掩码更完整），调高只保留高置信核心。</div>
       </div>
       <div class="pfoot">
         <button class="primary" onclick="query()">开始分割</button>
       <div class="hint" id="qstatus"></div>
-      </div>
-    </div>
-
-    <!-- 板块 2：本次选择结果 -->
-    <div class="panel">
-      <h3 style="margin:0 0 6px;font-size:13.5px">本次选择结果</h3>
-      <div class="pbody">
-        <table class="kv"><tbody id="ids_body"></tbody></table>
       </div>
     </div>
 
@@ -2271,57 +2333,12 @@ const LEFT = document.querySelector('main > section');
 const RIGHT = document.querySelector('main > aside');
 const PANELS = Array.from(document.querySelectorAll('aside > .panel'));
 
-/* 每个板块的最小高度（px）。低于这个值内容就太挤了。
- * 板块 1（提问）要放下提示词框 + 提示词卡片 + 两个开关；
- * 板块 2（选择结果）高度固定 —— 正好装下 3 行表格（见 PANEL2_ROWS）；
- * 板块 3（id 列表）留出可滚动区域；
- * 板块 4（原始输出）只要一个小窗口即可，JSON 长了在内部滚动。
- * 注意：ROW_MIN / ROW_WEIGHTS 现在只用来复算「板块 4」的高度，
- * 这样它的卡片高度就保持不变。 */
-const ROW_MIN = [196, 92, 124, 88];
-const ROW_WEIGHTS = [0.9, 0.4, 1.2, 0.25];
-
-/* 板块 2「本次选择结果」：高度固定，正好装下 3 行信息。
- * 真实高度由 measurePanel2() 按实际行高算出来（标题 + 内边距 + 3 行），
- * 这里是算不出来时的兜底值。 */
-const PANEL2_ROWS = 3;
-const PANEL2_FALLBACK = 138;
-
-/* 板块 1（提问）和板块 3（id 列表）分配剩余高度时的最小高度与权重。
- * 提问板块的内容最多（提示词框 + 提示词卡片 + 两个开关 + 按钮），
- * 给它大头；id 列表内部可滚动，压矮一点没关系。 */
-const FLEX_MIN = [196, 124];
-const FLEX_WEIGHTS = [2.0, 1.0];
-
-/* 量出「本次选择结果」卡片正好装下 PANEL2_ROWS 行所需的高度。
- * 表格行高会随「检测框」里有几个框而变（多行显示），所以不能写死像素值。 */
-function measurePanel2() {
-  const tb = document.getElementById('ids_body');
-  if (!tb) return PANEL2_FALLBACK;
-  const panel = tb.closest('.panel');
-  const h3 = panel && panel.querySelector('h3');
-  if (!panel || !h3) return PANEL2_FALLBACK;
-
-  const cs = getComputedStyle(panel);
-  const overhead = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom)
-    + parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth)
-    + h3.getBoundingClientRect().height
-    + parseFloat(getComputedStyle(h3).marginBottom);
-
-  const rows = Array.from(tb.querySelectorAll('tr'))
-    .map(tr => tr.getBoundingClientRect().height).filter(h => h > 0);
-  if (!rows.length) return PANEL2_FALLBACK;
-
-  // 取前 PANEL2_ROWS 行；行数不够时按最高的行补足，
-  // 保证卡片始终留得下 3 行（而不是只够显示当前那几行）。
-  const taken = rows.slice(0, PANEL2_ROWS);
-  let h = taken.reduce((a, b) => a + b, 0);
-  if (taken.length < PANEL2_ROWS) {
-    const mx = Math.max.apply(null, rows);
-    for (let i = taken.length; i < PANEL2_ROWS; i++) h += mx;
-  }
-  return Math.ceil(overhead + h);
-}
+/* 每个板块的最小高度（px）与分配权重。
+ * 板块 1（提问）内容最多（提示词框 + 提示词卡片 + 两个开关 + 置信度滑块
+ * + 按钮），给它大头；板块 2（id 列表）内部可滚动；板块 3（原始输出）
+ * 只要一个小窗口即可，JSON 长了在内部滚动。 */
+const PANEL_MIN = [210, 124, 88];
+const PANEL_WEIGHTS = [2.0, 1.2, 0.5];
 
 function syncAsideHeight() {
   if (!LEFT || !RIGHT) return;
@@ -2343,53 +2360,21 @@ function syncAsideHeight() {
   if (total <= 0) return;
   root.setProperty('--aside-max', total + 'px');
 
-  // 3 个 gap 要先扣掉，剩下的高度分给 4 个板块：
-  //   板块 2（本次选择结果）高度固定 —— 正好装下 3 行；
-  //   板块 4（检测器原始输出）高度固定 —— 保持原样不变；
-  //   板块 1（提问）和板块 3（id 列表）分掉剩下的高度。
+  // gap 要先扣掉，剩下的高度按保底 + 权重分给 3 个板块。
   // gap 必须和 CSS 里的 --gap 保持一致，否则两栏底边会错开。
   const gap = parseFloat(getComputedStyle(document.documentElement)
                             .getPropertyValue('--gap')) || 8;
   const usable = Math.max(120, total - gap * (PANELS.length - 1));
-
-  // ---- 板块 2：固定为「3 行」的高度 ----
-  const h2 = measurePanel2();
-
-  // ---- 板块 4：沿用原来的分配方式，保证它的卡片高度不变 ----
-  // 原算法：先给每个板块保底高度，再把剩余部分按权重分掉，
-  // 最后一个板块吸收浮点误差。于是板块 4 的高度等于
-  // usable - (板块1 + 板块2 + 板块3)，用同样的公式复算即可。
-  const minSum = ROW_MIN.reduce((a, b) => a + b, 0);
-  const extra = Math.max(0, usable - minSum);
-  const wSum = ROW_WEIGHTS.reduce((a, b) => a + b, 0);
-  const wAlloc = (i) => ROW_MIN[i] + extra * ROW_WEIGHTS[i] / wSum;
-  // 原算法下前 3 个板块的高度之和；板块 4 吸收误差。
-  const first3 = wAlloc(0) + wAlloc(1) + wAlloc(2);
-  const h4 = usable - first3;
-
-  // ---- 板块 1 和 3：分掉剩下的高度 ----
-  // 提问板块内容最多（提示词框 + 提示词卡片 + 两个开关 + 按钮），
-  // 给它更大的权重；id 列表内部可滚动，压矮一些也没关系。
-  const rest = usable - h2 - h4;
-  let h1, h3;
-  if (rest <= 0) {
-    // 空间不够（窗口很矮）：先保证两个板块都不为负。
-    h1 = Math.max(0, rest + FLEX_MIN[1]);
-    h3 = Math.max(0, rest - h1);
-  } else if (rest < FLEX_MIN[0] + FLEX_MIN[1]) {
-    // 不足以达到保底高度：按权重比例分配。
-    const w = FLEX_WEIGHTS[0] + FLEX_WEIGHTS[1];
-    h1 = rest * FLEX_WEIGHTS[0] / w;
-    h3 = rest - h1;
+  const minSum = PANEL_MIN.reduce((a, b) => a + b, 0);
+  let heights;
+  if (usable <= minSum) {
+    // 空间不够（窗口很矮）：按最小高度比例压缩，保证都不为负。
+    heights = PANEL_MIN.map(m => usable * m / minSum);
   } else {
-    const flexSum = FLEX_MIN.reduce((a, b) => a + b, 0);
-    const flexExtra = rest - flexSum;
-    const flexWSum = FLEX_WEIGHTS.reduce((a, b) => a + b, 0);
-    h1 = FLEX_MIN[0] + flexExtra * FLEX_WEIGHTS[0] / flexWSum;
-    h3 = rest - h1;   // 吸收浮点误差
+    const extra = usable - minSum;
+    const wSum = PANEL_WEIGHTS.reduce((a, b) => a + b, 0);
+    heights = PANEL_MIN.map((m, i) => m + extra * PANEL_WEIGHTS[i] / wSum);
   }
-
-  const heights = [h1, h2, h3, h4];
   heights.forEach((h, i) => root.setProperty('--r' + (i + 1), Math.max(0, h) + 'px'));
 }
 
@@ -2463,8 +2448,10 @@ async function highlightId(id) {
   if (j.error) { setStatus(`<span class="warn">${j.error}</span>`); return; }
 
   $('img_overlay').src = j.overlay;
+  // 只有当前选中的 id 才参与置信度滑块的实时重建。
+  highlightedIds = j.ids || [];
 
-  // 高亮态：命中的行标红（红点 + 淡红底色）。
+  // 高亮态：命中的行标蓝（蓝点 + 淡蓝底色，与界面强调色一致）。
   document.querySelectorAll('#idlist tr').forEach(tr => {
     tr.classList.toggle('active', +tr.dataset.id === id);
   });
@@ -2535,20 +2522,51 @@ async function query() {
     ? ` · <span class="dim">GLSpaG ${j.n_global_views} 视角投票 / ${j.n_local_views} 视角精修</span>`
     : ` · <span class="dim">引擎 MLLM</span>`;
   setStatus(`<span class="ok">3D id ${ids}${p2}</span>${gl}`);
-  $('ids_body').innerHTML =
-    `<tr><td class="k">3D id</td><td class="v">${ids}</td></tr>` +
-    `<tr><td class="k">检测框</td><td class="v">${fmtBoxes(j.boxes)}</td></tr>` +
-    `<tr><td class="k">CLIP 置信度</td><td class="v">${j.prob === null ? '—' : j.prob.toFixed(4)}</td></tr>` +
-    (j.glspag ? `<tr><td class="k">GLSpaG</td><td class="v">全局 ${j.n_global_views} 视角 / 局部 ${j.n_local_views} 视角</td></tr>` : '');
-  // 表格行数变了（检测框可能有多个），板块 2 的固定高度要跟着重算。
-  syncAsideHeight();
-
   // 3D 掩码已激活：提示用户轨道相机现在显示的是该物体的 3D 掩码。
   setMaskBadge(ids, j.glspag);
   // 轨道相机需要重绘，才能带上 3D 掩码的红色高亮。
   orbitThrottled(480, 90);
   refreshObjectOrbit();
 }
+
+/* ---------------- 置信度滑块 ----------------
+ * 拖动时实时重建所选 id 的 3D 掩码（改用新的 softmax 阈值），并刷新
+ * 场景轨道相机与物体视察视口。请求做了节流：同一时间最多一个在飞，
+ * 期间只保留最新值，避免拖动时把 GPU 压垮。
+ */
+let confInFlight = false, confQueued = null, confTimer = null;
+function setConfidenceLabel() {
+  $('confidence_val').textContent = (+$('confidence').value).toFixed(2);
+}
+async function applyConfidence() {
+  const thr = +$('confidence').value;
+  if (confInFlight) { confQueued = thr; return; }
+  confInFlight = true;
+  try {
+    const r = await fetch('/api/mask_threshold', { method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ threshold: thr, ids: highlightedIds || [],
+                             view_idx: +$('view_idx').value || 0,
+                             prune: $('prune_mask').checked }) });
+    const j = await r.json();
+    if (j.error) { setStatus(`<span class="warn">${j.error}</span>`); return; }
+    if (j.overlay) $('img_overlay').src = j.overlay;
+    orbitThrottled(480, 90);
+    if (highlightedIds && highlightedIds.length) objOrbitThrottled(480, 88);
+  } catch (e) { /* 忽略网络抖动 */ }
+  finally {
+    confInFlight = false;
+    if (confQueued !== null) {
+      const next = confQueued; confQueued = null;
+      if (next !== thr) { confTimer = setTimeout(applyConfidence, 30); }
+    }
+  }
+}
+$('confidence').addEventListener('input', () => {
+  setConfidenceLabel();
+  clearTimeout(confTimer);
+  confTimer = setTimeout(applyConfidence, 80);   // 拖动时约 12 次/秒
+});
 
 /* 切换「清理孤立碎片」后，重新对当前选择应用一次 */
 document.addEventListener('DOMContentLoaded', () => {
@@ -2561,7 +2579,11 @@ document.addEventListener('DOMContentLoaded', () => {
       // 直接引用即可（原来写成 window.highlightedIds 永远是 undefined，
       // 导致切换清理开关后掩码根本没重新计算）。
       body: JSON.stringify({ prune: cb.checked, ids: highlightedIds || [] }) })
-      .then(() => orbitThrottled(480, 90))
+      .then(() => {
+        // 3D 掩码变了：场景轨道相机与物体视察视口都要按新掩码重绘。
+        orbitThrottled(480, 90);
+        if (highlightedIds && highlightedIds.length) objOrbitThrottled(480, 88);
+      })
       .catch(() => {});
   });
 });
@@ -2576,15 +2598,6 @@ function setMaskBadge(ids, isGlspag, idPrompted = false) {
     (isGlspag ? (idPrompted ? '（ID 投影提示 SAM + GLSpaG 局部精修）'
                            : '（GLSpaG 全局投票 + 局部精修，轨道相机显示其 3D 范围）')
               : '（轨道相机显示其 3D 范围）');
-}
-
-/* 把检测框排成一行一个框，而不是一整段挤在一起的 JSON */
-function fmtBoxes(boxes) {
-  if (!boxes || !boxes.length) return '—';
-  return boxes.map(b => {
-    const v = Array.isArray(b) ? b : [b];
-    return `<span class="bx"><code>[${v.map(n => Number(n).toFixed(0)).join(', ')}]</code></span>`;
-  }).join('');
 }
 
 /* ---------------- 轨道相机：鼠标拖拽 / 滚轮缩放 / 平移 ---------------- */
