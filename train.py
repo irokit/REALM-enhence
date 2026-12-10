@@ -10,6 +10,8 @@ import os
 import torch
 from random import randint
 from utils.loss_utils import l1_loss, ssim, loss_cls_3d
+import torch.nn.functional as F
+from utils.vote_labels import compute_vote_labels
 import sys
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state
@@ -39,6 +41,29 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)
         gaussians.restore(model_params, opt)
+
+    # --- P0: per-Gaussian vote supervision ---------------------------------
+    # Project every Gaussian into all training views, sample the DEVA id at
+    # that pixel and vote.  The winning label gives each Gaussian a *direct*
+    # target (see utils/vote_labels.py); points without a consensus are -1.
+    if getattr(opt, "lambda_vote", 0.0) > 0:
+        try:
+            vlabels, vconf, vtotal = compute_vote_labels(
+                gaussians.get_xyz.detach(), scene.getTrainCameras(),
+                num_classes,
+                vote_threshold=getattr(opt, "vote_threshold", 0.5),
+                min_votes=getattr(opt, "vote_min_votes", 3))
+            gaussians.vote_labels = vlabels
+            gaussians.vote_conf = vconf
+            n_valid = int((vlabels >= 0).sum())
+            print(f"[P0] vote labels: {n_valid}/{vlabels.shape[0]} Gaussians "
+                  f"supervised ({100.0 * n_valid / max(1, vlabels.shape[0]):.1f}%), "
+                  f"mean winning share "
+                  f"{float(vconf[vlabels >= 0].mean()) if n_valid else 0.0:.2f}")
+        except Exception as e:
+            print(f"[P0] vote labels unavailable ({e}); continuing without them")
+            gaussians.vote_labels = None
+            gaussians.vote_conf = None
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
@@ -92,7 +117,22 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         loss_obj = cls_criterion(logits.unsqueeze(0), gt_obj.unsqueeze(0)).squeeze().mean()
         loss_obj = loss_obj / torch.log(torch.tensor(num_classes))  # normalize to (0,1)
 
-            
+        # P0: direct per-Gaussian CE on the 3D identity features.  This is
+        # the term that supervises Gaussians which barely contribute to any
+        # rendered pixel (occluded / low-opacity floaters).
+        loss_vote = None
+        if (getattr(opt, "lambda_vote", 0.0) > 0
+                and getattr(gaussians, "vote_labels", None) is not None
+                and gaussians.vote_labels.shape[0] == gaussians._objects_dc.shape[0]):
+            _vl = gaussians.vote_labels
+            _valid = _vl >= 0
+            if bool(_valid.any()):
+                # (num_classes, N, 1) -> (num_classes, N)
+                _logits3d = classifier(gaussians._objects_dc.permute(2, 0, 1))[:, :, 0]
+                loss_vote = F.cross_entropy(
+                    _logits3d[:, _valid].t().contiguous(), _vl[_valid]) / torch.log(torch.tensor(float(num_classes)))
+                loss_vote = loss_vote * float(opt.lambda_vote)
+
         # Loss
         gt_image = viewpoint_cam.original_image.cuda()
         Ll1 = l1_loss(image, gt_image)
@@ -106,6 +146,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image)) + loss_obj + loss_obj_3d
         else:
             loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image)) + loss_obj
+        if loss_vote is not None:
+            loss = loss + loss_vote
 
         loss.backward()
         iter_end.record()
@@ -243,6 +285,10 @@ if __name__ == "__main__":
     args.reg3d_lambda_val = config.get("reg3d_lambda_val", 2)
     args.reg3d_max_points = config.get("reg3d_max_points", 300000)
     args.reg3d_sample_size = config.get("reg3d_sample_size", 1000)
+    # --- P0 knob retained: direct per-Gaussian vote supervision only ---
+    args.lambda_vote = config.get("lambda_vote", 1.0)
+    args.vote_threshold = config.get("vote_threshold", 0.5)
+    args.vote_min_votes = config.get("vote_min_votes", 3)
     
     print("Optimizing " + args.model_path)
 

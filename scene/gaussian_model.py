@@ -54,6 +54,12 @@ class GaussianModel:
         self._rotation = torch.empty(0)
         self._opacity = torch.empty(0)
         self._objects_dc = torch.empty(0)
+        # P0: per-Gaussian vote labels/confidence, kept in sync with the
+        # tensors below whenever densification appends and pruning removes
+        # points (children inherit their parent's vote).  ``None`` disables
+        # the per-Gaussian supervision entirely.
+        self.vote_labels = None
+        self.vote_conf = None
         self.num_objects = 16
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
@@ -605,6 +611,10 @@ class GaussianModel:
 
         self.denom = self.denom[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
+        if getattr(self, "vote_labels", None) is not None and self.vote_labels.shape[0] == valid_points_mask.shape[0]:
+            self.vote_labels = self.vote_labels[valid_points_mask]
+        if getattr(self, "vote_conf", None) is not None and self.vote_conf.shape[0] == valid_points_mask.shape[0]:
+            self.vote_conf = self.vote_conf[valid_points_mask]
 
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
@@ -628,7 +638,7 @@ class GaussianModel:
 
         return optimizable_tensors
 
-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_objects_dc):
+    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_objects_dc, new_vote_labels=None, new_vote_conf=None):
         d = {"xyz": new_xyz,
         "f_dc": new_features_dc,
         "f_rest": new_features_rest,
@@ -649,6 +659,23 @@ class GaussianModel:
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+        # Keep vote supervision aligned: children inherit the parent's vote
+        # (split/clone pass new_vote_* explicitly); points without a vote
+        # (e.g. concat_new_object) are marked -1 = ignored by the loss.
+        if getattr(self, "vote_labels", None) is not None:
+            n_new = new_xyz.shape[0]
+            if new_vote_labels is None:
+                new_vote_labels = torch.full((n_new,), -1, dtype=self.vote_labels.dtype,
+                                             device=self.vote_labels.device)
+            if new_vote_conf is None:
+                new_vote_conf = torch.zeros(n_new, dtype=self.vote_conf.dtype,
+                                            device=self.vote_conf.device)
+            if self.vote_labels.shape[0] + n_new == self.get_xyz.shape[0]:
+                self.vote_labels = torch.cat([self.vote_labels, new_vote_labels.to(self.vote_labels.device)])
+                self.vote_conf = torch.cat([self.vote_conf, new_vote_conf.to(self.vote_conf.device)])
+            else:
+                self.vote_labels = None
+                self.vote_conf = None
 
     def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
         n_init_points = self.get_xyz.shape[0]
@@ -671,7 +698,9 @@ class GaussianModel:
         new_opacity = self._opacity[selected_pts_mask].repeat(N,1)
         new_objects_dc = self._objects_dc[selected_pts_mask].repeat(N,1,1)
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_objects_dc)
+        new_vote_labels = self.vote_labels[selected_pts_mask].repeat(N) if getattr(self, "vote_labels", None) is not None else None
+        new_vote_conf = self.vote_conf[selected_pts_mask].repeat(N) if getattr(self, "vote_conf", None) is not None else None
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_objects_dc, new_vote_labels, new_vote_conf)
 
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
@@ -689,8 +718,10 @@ class GaussianModel:
         new_scaling = self._scaling[selected_pts_mask]
         new_rotation = self._rotation[selected_pts_mask]
         new_objects_dc = self._objects_dc[selected_pts_mask]
+        new_vote_labels = self.vote_labels[selected_pts_mask] if getattr(self, "vote_labels", None) is not None else None
+        new_vote_conf = self.vote_conf[selected_pts_mask] if getattr(self, "vote_conf", None) is not None else None
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_objects_dc)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_objects_dc, new_vote_labels, new_vote_conf)
 
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
         grads = self.xyz_gradient_accum / self.denom

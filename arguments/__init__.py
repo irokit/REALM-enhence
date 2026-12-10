@@ -94,6 +94,13 @@ class OptimizationParams(ParamGroup):
         self.reg3d_lambda_val = 2
         self.reg3d_max_points = 300000
         self.reg3d_sample_size = 1000
+        # --- P0 retained: direct per-Gaussian CE against multi-view vote
+        # labels (0 disables).  All other P0 changes are reverted to the
+        # original REALM implementation.
+        self.lambda_vote = 1.0
+        # Vote acceptance: winning share and minimum supporting views.
+        self.vote_threshold = 0.5
+        self.vote_min_votes = 3
 
         # Learning rate of the 3D mask during the local-refinement stage.
         # The mask is optimised with Adam, so the step size is roughly the

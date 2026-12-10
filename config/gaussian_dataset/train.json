@@ -5,5 +5,8 @@
     "reg3d_k": 5,
     "reg3d_lambda_val": 2,
     "reg3d_max_points": 200000,
-    "reg3d_sample_size": 1000
+    "reg3d_sample_size": 1000,
+    "lambda_vote": 1.0,
+    "vote_threshold": 0.5,
+    "vote_min_votes": 3
 }
