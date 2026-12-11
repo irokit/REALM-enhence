@@ -231,6 +231,17 @@ class RealmViewer:
         self._last_mask3d = None
         # Whether to drop spatially detached fragments of the 3D mask.
         self.prune_masks = True
+        # Fragment-cleanup method used by prune_mask_components():
+        #   "off"      – no cleaning
+        #   "scale"    – ① scale-aware connectivity (centre distance vs. the
+        #                two Gaussians' own extents)
+        #   "adaptive" – ② connectivity radius derived from the mask's own
+        #                kNN distances (density-adaptive)
+        #   "bridge"   – ③ fixed-radius connectivity, but components separated by
+        #                only 1–2 non-mask "bridge" Gaussians are merged back
+        # Kept as a mode (not just a bool) so the UI can A/B-compare the
+        # methods on the same selection.
+        self.prune_mode = "scale"
         # Confidence threshold applied to the class softmax when building a
         # 3D mask (paper Eq. 6 uses argmax, i.e. an implicit 0.5 cut).  The
         # viewer exposes it as a slider so the mask's confidence range can be
@@ -1145,9 +1156,33 @@ class RealmViewer:
     # ------------------------------------------------------------------ #
     # 3D mask clean-up
     # ------------------------------------------------------------------ #
+    # Fragment-cleanup methods selectable in the UI (``self.prune_mode``):
+    #   "off"      – return the mask unchanged
+    #   "scale"    – ① connect when the centre distance is within the two
+    #                Gaussians' own extents (2·max-scale each), not just
+    #                inside the fixed radius
+    #   "adaptive" – ② radius set from the mask's own kNN distances, so
+    #                sparse-but-real parts are not split for being sparse
+    #   "bridge"   – ③ keep the fixed radius, but merge back components that
+    #                are only separated by 1–2 non-mask "bridge" Gaussians
+    PRUNE_MODES = ("off", "scale", "adaptive", "bridge")
+
+    def set_prune_mode(self, mode) -> str:
+        """Validate and store the fragment-cleanup method; returns it."""
+        if mode is None:
+            return self.prune_mode
+        mode = str(mode).strip().lower()
+        if mode in ("", "none", "false"):
+            mode = "off"
+        if mode not in self.PRUNE_MODES:
+            mode = "scale"
+        self.prune_mode = mode
+        self.prune_masks = mode != "off"
+        return mode
+
     def prune_mask_components(self, mask: torch.Tensor, radius: float = 0.03,
-                              keep_ratio: float = 0.02) -> torch.Tensor:
-        """Keep only the dominant 3D connected component of ``mask``.
+                              keep_ratio: float = 0.02, method: str = None) -> torch.Tensor:
+        """Drop spatially detached fragments of a 3D mask.
 
         The per-Gaussian instance feature field (paper Eq. 6) is a *per-point
         classification*, so an object can end up with a few detached
@@ -1156,15 +1191,35 @@ class RealmViewer:
         figurines/id 47: 117 Gaussians beyond the 98th percentile radius, and
         the mask's spatial extent was 4.64 units vs. 0.53 for the body).
 
-        This removes those fragments by keeping only the largest connected
-        component of the point cloud, where two Gaussians are connected when
-        they are closer than ``radius``.  Components smaller than
-        ``keep_ratio`` (as a fraction of the largest) are dropped as well.
+        All methods below only differ in how *connectivity* between masked
+        Gaussians is decided; afterwards a component is kept when it is not
+        smaller than ``keep_ratio`` of the largest component (the "bridge"
+        method additionally rescues components joined to the largest one
+        through at most two non-mask bridge Gaussians):
+
+        * ``scale``    – centres closer than the sum of the two Gaussians'
+          own extents (``2 * max(scaling)`` each, i.e. roughly their
+          2-sigma ellipsoid reach), with the fixed radius as a floor.
+          Large Gaussians at an object's edge are no longer orphaned just
+          because their *centres* are far apart.
+        * ``adaptive`` – radius derived from the mask itself:
+          ``2 * median(distance to the 5th nearest masked neighbour)``,
+          clamped to ``[0.5, 6] * radius``.  Sparse regions of a real
+          object get a larger radius; dense sprinkles get a smaller one.
+        * ``bridge``   – fixed radius, but a component separated from the
+          largest one by only 1–2 non-mask Gaussians (e.g. a few points
+          the classifier assigned elsewhere, breaking the surface) is
+          merged back instead of deleted.
 
         This is a *post-processing* step on top of Eq. 6 / Eq. 8; it does not
         change the paper's method, it only removes spatial outliers.
+        ``method=None`` uses ``self.prune_mode`` (the UI selector).
         """
         from scipy.spatial import cKDTree
+
+        method = self.set_prune_mode(method) if method is not None else self.prune_mode
+        if method == "off":
+            return mask
 
         m = mask.detach().cpu().numpy() > 0.5
         idx = np.nonzero(m)[0]
@@ -1173,32 +1228,108 @@ class RealmViewer:
 
         xyz = self.gaussians.get_xyz.detach().cpu().numpy()
         pts = xyz[idx]
-
+        n = len(pts)
         tree = cKDTree(pts)
-        pairs = tree.query_pairs(radius, output_type="ndarray")
-        parent = np.arange(len(pts))
 
-        def find(x):
+        def find(x, parent):
             while parent[x] != x:
                 parent[x] = parent[parent[x]]
                 x = parent[x]
             return x
 
-        for a, b in pairs:
-            ra, rb = find(a), find(b)
-            if ra != rb:
-                parent[ra] = rb
+        def components_from_pairs(pairs):
+            parent = np.arange(n)
 
-        roots = np.array([find(i) for i in range(len(pts))])
-        _, labels = np.unique(roots, return_inverse=True)
-        sizes = np.bincount(labels)
+            def _find(x):
+                return find(x, parent)
+
+            for a, b in pairs:
+                ra, rb = _find(int(a)), _find(int(b))
+                if ra != rb:
+                    parent[ra] = rb
+            roots = np.array([_find(i) for i in range(n)])
+            _, labels = np.unique(roots, return_inverse=True)
+            return labels, np.bincount(labels)
+
+        rescued = np.zeros(n, dtype=bool)  # bridge method only
+
+        if method == "scale":
+            # Each Gaussian reaches ~2 sigma along its longest axis.
+            try:
+                scales = self.gaussians.get_scaling.detach().cpu().numpy()[idx]
+                eff_r = 2.0 * scales.max(axis=1)
+            except Exception:
+                eff_r = np.full(n, radius)
+            k = int(min(16, n - 1))
+            dists, nbrs = tree.query(pts, k=k + 1)
+            pairs = []
+            for i in range(n):
+                for d, j in zip(np.atleast_1d(dists[i])[1:], np.atleast_1d(nbrs[i])[1:]):
+                    thr = max(radius, eff_r[i] + eff_r[j])
+                    if d <= thr:
+                        pairs.append((i, int(j)))
+            labels, sizes = components_from_pairs(pairs)
+        elif method == "adaptive":
+            kk = int(min(6, n))
+            dists, _ = tree.query(pts, k=kk)
+            d_k = np.atleast_2d(dists)[:, -1] if kk > 1 else np.full(n, radius)
+            r_eff = float(np.clip(2.0 * np.median(d_k), 0.5 * radius, 6.0 * radius))
+            labels, sizes = components_from_pairs(
+                tree.query_pairs(r_eff, output_type="ndarray"))
+        elif method == "bridge":
+            labels, sizes = components_from_pairs(
+                tree.query_pairs(radius, output_type="ndarray"))
+            largest = int(sizes.max())
+            main_label = int(sizes.argmax())
+            # Candidate bridge points: non-mask Gaussians adjacent (within
+            # `radius`) to some masked Gaussian.
+            all_tree = cKDTree(xyz)
+            neigh_lists = all_tree.query_ball_point(pts, r=radius)
+            is_masked = np.zeros(len(xyz), dtype=bool)
+            is_masked[idx] = True
+            _cand = [np.asarray(v, dtype=int) for v in neigh_lists if len(v)]
+            bridge_idx = (np.unique(np.concatenate(_cand)) if _cand
+                          else np.empty(0, dtype=int))
+            bridge_idx = bridge_idx[~is_masked[bridge_idx]] if bridge_idx.size else bridge_idx
+            if bridge_idx.size:
+                # Local graph over masked points + bridge candidates.
+                local_pts = np.concatenate([pts, xyz[bridge_idx]], axis=0)
+                local_tree = cKDTree(local_pts)
+                lpairs = local_tree.query_pairs(radius, output_type="ndarray")
+                adj = [[] for _ in range(len(local_pts))]
+                for a, b in lpairs:
+                    adj[int(a)].append(int(b))
+                    adj[int(b)].append(int(a))
+                # BFS from the largest masked component; a path may pass
+                # through at most 2 consecutive bridge nodes before it
+                # must reach masked points again (streak resets there).
+                from collections import deque
+                reached_masked = set(np.nonzero(labels == main_label)[0].tolist())
+                dq = deque((int(v), 0) for v in reached_masked)
+                seen = {(int(v), 0) for v in reached_masked}
+                while dq:
+                    node, streak = dq.popleft()
+                    for nb in adj[node]:
+                        if nb < n:  # masked neighbour: streak resets
+                            reached_masked.add(nb)
+                            state = (nb, 0)
+                        else:
+                            if streak + 1 > 2:
+                                continue
+                            state = (nb, streak + 1)
+                        if state not in seen:
+                            seen.add(state)
+                            dq.append(state)
+                rescued[list(reached_masked)] = True
+
         largest = int(sizes.max())
         # Keep the dominant component and anything comparable in size to it.
         min_size = max(1, int(round(keep_ratio * largest)))
         keep_labels = np.nonzero(sizes >= min_size)[0]
+        keep = np.isin(labels, keep_labels) | rescued
 
         out = mask.detach().clone()
-        drop = idx[~np.isin(labels, keep_labels)]
+        drop = idx[~keep]
         if len(drop):
             out[torch.from_numpy(drop).to(out.device)] = 0.0
         return out
@@ -1805,9 +1936,10 @@ def build_app(viewer: RealmViewer):
         if not isinstance(raw_ids, (list, tuple)):
             raw_ids = [raw_ids]
         view_idx = int(data.get("view_idx", viewer.current_view_idx))
-        prune = data.get("prune")
-        if prune is not None:
-            viewer.prune_masks = bool(prune)
+        if data.get("prune_mode") is not None:
+            viewer.set_prune_mode(data.get("prune_mode"))
+        elif data.get("prune") is not None:
+            viewer.set_prune_mode("scale" if data.get("prune") else "off")
         threshold = data.get("threshold")
         if threshold is not None:
             viewer.mask_threshold = min(1.0, max(0.0, float(threshold)))
@@ -1841,10 +1973,11 @@ def build_app(viewer: RealmViewer):
         # Whether to run the full GLSpaG pipeline (paper Sec. 3.3/3.4) or
         # the single-view LMSeg (Sec. 3.2).
         glspag = bool(data.get("glspag", False))
-        # Whether to drop the spatially detached fragments of the 3D mask.
-        prune = data.get("prune")
-        if prune is not None:
-            viewer.prune_masks = bool(prune)
+        # Fragment-cleanup method for the 3D mask (see prune_mask_components).
+        if data.get("prune_mode") is not None:
+            viewer.set_prune_mode(data.get("prune_mode"))
+        elif data.get("prune") is not None:
+            viewer.set_prune_mode("scale" if data.get("prune") else "off")
 
         try:
             with lock:
@@ -1871,12 +2004,23 @@ def build_app(viewer: RealmViewer):
 
     @app.route("/api/prune_mask", methods=["POST"])
     def prune_mask():
-        """Toggle the 3D-mask clean-up and re-apply it to the selection."""
+        """Set the fragment-cleanup method and re-apply it to the selection.
+
+        Accepts ``prune_mode`` in {off, scale, adaptive, bridge}
+        (the UI buttons); the legacy boolean ``prune`` is still honoured
+        (True -> scale, False -> off) for older clients/tests.
+        """
         data = request.get_json(force=True) or {}
-        prune = bool(data.get("prune", True))
         ids = data.get("ids") or []
         with lock:
-            viewer.prune_masks = prune
+            if data.get("prune_mode") is not None:
+                mode = viewer.set_prune_mode(data.get("prune_mode"))
+            elif data.get("prune") is not None:
+                mode = viewer.set_prune_mode(
+                    "scale" if data.get("prune") else "off")
+            else:
+                mode = viewer.prune_mode
+            prune = mode != "off"
             if ids:
                 if (viewer._last_mask3d is not None and
                         set(map(int, ids)) == set(viewer._active_ids)):
@@ -1885,7 +2029,10 @@ def build_app(viewer: RealmViewer):
                                              if prune else mask)
                 else:
                     viewer.set_active_ids(list(ids), prune=prune)
-        return jsonify({"ok": True, "prune": prune})
+            kept = (int((viewer._active_mask3d > 0.5).sum())
+                    if viewer._active_mask3d is not None else None)
+        return jsonify({"ok": True, "prune": prune, "prune_mode": mode,
+                        "kept_gaussians": kept})
 
     @app.route("/api/mask_threshold", methods=["POST"])
     def mask_threshold():
@@ -1899,8 +2046,10 @@ def build_app(viewer: RealmViewer):
         thr = min(1.0, max(0.0, float(data.get("threshold", 0.5))))
         ids = [int(i) for i in (data.get("ids") or [])]
         view_idx = int(data.get("view_idx", viewer.current_view_idx))
-        if data.get("prune") is not None:
-            viewer.prune_masks = bool(data["prune"])
+        if data.get("prune_mode") is not None:
+            viewer.set_prune_mode(data.get("prune_mode"))
+        elif data.get("prune") is not None:
+            viewer.set_prune_mode("scale" if data["prune"] else "off")
         payload = {"threshold": thr, "ids": ids}
         try:
             with lock:
@@ -2109,6 +2258,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .chip { padding:4px 9px; border-radius:20px; background:var(--hover); border:1px solid var(--line);
           font-size:12px; cursor:pointer; color:var(--fg); }
   .chip:hover { background:#e4e9f0; }
+  .prune-btns { display:flex; flex-wrap:wrap; gap:5px; margin-top:4px; }
+  .prune-btns button { width:auto; flex:1 1 auto; padding:5px 7px; font-size:11.5px; border-radius:16px; }
+  .prune-btns button.active { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
   table { width:100%; border-collapse:collapse; font-size:12.5px; }
   th,td { text-align:left; padding:5px 6px; border-bottom:1px solid var(--line); }
   th { color:var(--dim); font-weight:500; }
@@ -2245,25 +2397,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
                value="有个孩子喜欢蓝色,找什么玩具她会开心？">
       <div class="chips" id="chips"></div>
         <label class="switchrow" style="margin-top:14px">
-          <input type="checkbox" id="glspag">
+          <input type="checkbox" id="glspag" checked>
           <span class="switch"></span>
           <span class="switchlabel">
             启用 GLSpaG
             <em>多视角全局推理 + 局部精修（论文 §3.3 / §3.4）</em>
           </span>
         </label>
-        <label class="switchrow">
-          <input type="checkbox" id="prune_mask" checked>
-          <span class="switch"></span>
-          <span class="switchlabel">
-            清理 3D 掩码中的孤立碎片
-            <em>只保留空间上连通的物体本体，去掉远处散落的高斯</em>
-          </span>
-        </label>
+        <label>清理方法</label>
+        <div class="prune-btns" id="prune_modes">
+          <button type="button" data-mode="off">关闭</button>
+          <button type="button" data-mode="scale" class="active">①尺度感知</button>
+          <button type="button" data-mode="adaptive">②自适应半径</button>
+          <button type="button" data-mode="bridge">③桥接合并</button>
+        </div>
         <label for="confidence">3D 掩码置信度阈值
           <span id="confidence_val" class="dim">0.50</span></label>
         <input id="confidence" type="range" min="0.05" max="0.95" step="0.05" value="0.5">
-        <div class="hint">调低会纳入分类器不太确定的高斯（掩码更完整），调高只保留高置信核心。</div>
       </div>
       <div class="pfoot">
         <button class="primary" onclick="query()">开始分割</button>
@@ -2433,6 +2583,32 @@ function clearHighlight() {
   setObjBadge(null);
 }
 
+/* 当前碎片清理方法：off / scale / adaptive / bridge（与后端 prune_mode 对应） */
+let pruneMode = 'scale';
+function syncPruneButtons(mode) {
+  pruneMode = mode || pruneMode;
+  document.querySelectorAll('#prune_modes button').forEach(b => {
+    b.classList.toggle('active', b.dataset.mode === pruneMode);
+  });
+}
+function applyPruneMode(mode) {
+  syncPruneButtons(mode);
+  return fetch('/api/prune_mask', { method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ prune_mode: pruneMode, prune: pruneMode !== 'off',
+                           ids: highlightedIds || [] }) })
+    .then(r => r.json())
+    .then(j => {
+      orbitThrottled(480, 90);
+      if (highlightedIds && highlightedIds.length) objOrbitThrottled(480, 88);
+      if (j && (j.kept_gaussians !== null && j.kept_gaussians !== undefined)) {
+        setStatus(`<span class="dim">清理方法 ${pruneMode}：保留 ${j.kept_gaussians} 个高斯</span>`);
+      }
+      return j;
+    })
+    .catch(() => {});
+}
+
 let highlightBusy = false;
 async function highlightId(id) {
   if (highlightBusy) return;
@@ -2443,7 +2619,7 @@ async function highlightId(id) {
   const r = await fetch('/api/highlight', { method:'POST',
     headers:{'Content-Type':'application/json'},
     body: JSON.stringify({ ids: [id], view_idx: +$('view_idx').value || 0,
-      glspag: useGlspag, prune: $('prune_mask').checked }) });
+      glspag: useGlspag, prune_mode: pruneMode, prune: pruneMode !== 'off' }) });
   const j = await r.json();
   if (j.error) { setStatus(`<span class="warn">${j.error}</span>`); return; }
 
@@ -2497,7 +2673,7 @@ async function query() {
     ? 'GLSpaG 全局推理中…（16 个视角的 MLLM 调用并行发出，约 30–45 秒）'
     : '运行中…');
   const body = { prompt: p, view_idx: +$('view_idx').value, glspag: useGlspag,
-                 prune: $('prune_mask').checked };
+                 prune_mode: pruneMode, prune: pruneMode !== 'off' };
   const r = await fetch('/api/query', { method:'POST',
     headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
   const j = await r.json();
@@ -2547,7 +2723,7 @@ async function applyConfidence() {
       headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ threshold: thr, ids: highlightedIds || [],
                              view_idx: +$('view_idx').value || 0,
-                             prune: $('prune_mask').checked }) });
+                             prune_mode: pruneMode, prune: pruneMode !== 'off' }) });
     const j = await r.json();
     if (j.error) { setStatus(`<span class="warn">${j.error}</span>`); return; }
     if (j.overlay) $('img_overlay').src = j.overlay;
@@ -2568,24 +2744,12 @@ $('confidence').addEventListener('input', () => {
   confTimer = setTimeout(applyConfidence, 80);   // 拖动时约 12 次/秒
 });
 
-/* 切换「清理孤立碎片」后，重新对当前选择应用一次 */
+/* 切换清理方法按钮后，重新对当前选择应用一次 */
 document.addEventListener('DOMContentLoaded', () => {
-  const cb = $('prune_mask');
-  if (!cb) return;
-  cb.addEventListener('change', () => {
-    fetch('/api/prune_mask', { method:'POST',
-      headers:{'Content-Type':'application/json'},
-      // highlightedIds 是脚本里的顶层 let 变量，不挂在 window 上，
-      // 直接引用即可（原来写成 window.highlightedIds 永远是 undefined，
-      // 导致切换清理开关后掩码根本没重新计算）。
-      body: JSON.stringify({ prune: cb.checked, ids: highlightedIds || [] }) })
-      .then(() => {
-        // 3D 掩码变了：场景轨道相机与物体视察视口都要按新掩码重绘。
-        orbitThrottled(480, 90);
-        if (highlightedIds && highlightedIds.length) objOrbitThrottled(480, 88);
-      })
-      .catch(() => {});
+  document.querySelectorAll('#prune_modes button').forEach(btn => {
+    btn.addEventListener('click', () => applyPruneMode(btn.dataset.mode));
   });
+  syncPruneButtons(pruneMode);
 });
 
 /* 3D 掩码状态徽标 */
